@@ -1,0 +1,400 @@
+"""Operators: create, presets, camera, render setup, editing helpers, remove."""
+
+import math
+import os
+import traceback
+
+import bpy
+from mathutils import Vector
+
+from . import core, geometry, materials, presets
+
+DEFAULT_PRESET = "REFERENCE"
+
+
+# ------------------------------------------------------------------ creation
+def _build_effect(context, sources, info, preset_id):
+    scene = context.scene
+    uid = core.new_uid()
+
+    effect = bpy.data.objects.new("Dissolve FX", bpy.data.meshes.new("Dissolve FX"))
+    core.tag(effect, uid, core.ROLE_EFFECT)
+    core.tag(effect.data, uid, core.ROLE_MESH_EFFECT)
+    scene.collection.objects.link(effect)
+    effect["dfx_bounds"] = [*info["low"], *info["high"]]
+    effect["dfx_show_source"] = 0
+
+    try:
+        # Source collection (linked into the scene so Collection Info always evaluates)
+        coll = bpy.data.collections.new(f"DFX Source {effect.name}")
+        core.tag(coll, uid, core.ROLE_COLLECTION)
+        scene.collection.children.link(coll)
+        for obj in sources:
+            coll.objects.link(obj)
+
+        solid = materials.make_model_material(f"DFX {effect.name} - Model", uid,
+                                              info["zmin"], info["height"])
+        streak = materials.make_streak_material(f"DFX {effect.name} - Streaks", uid,
+                                                info["zmin"], info["height"])
+        materials.link_look_drivers(streak, solid)
+
+        ng = geometry.build_tree(f"DFX {effect.name} - Nodes", coll, info, solid, streak, uid)
+        mod = effect.modifiers.new("Dissolve FX", 'NODES')
+        mod.node_group = ng
+
+        # Floor glow plane
+        center = (info["low"] + info["high"]) / 2
+        extent = info["high"] - info["low"]
+        glow_mat = materials.make_glow_material(f"DFX {effect.name} - Glow", uid, "#ff7a50")
+        glow = materials.make_glow_object(f"DFX Glow {effect.name}", glow_mat, center,
+                                          extent.x * 1.3, extent.y * 1.3,
+                                          info["zmin"] - info["height"] * 0.03, uid)
+        scene.collection.objects.link(glow)
+
+        # Hide the originals, remembering their previous visibility
+        for obj in sources:
+            obj["dfx_prev_hide_viewport"] = int(obj.hide_get())
+            obj["dfx_prev_hide_render"] = int(obj.hide_render)
+            core.tag(obj, uid, core.ROLE_SOURCE)
+            try:
+                obj.hide_set(True)
+            except Exception:
+                pass
+            obj.hide_render = True
+
+        preset = presets.get_preset(preset_id) or presets.get_preset(DEFAULT_PRESET)
+        presets.apply_look(scene, effect, preset)
+
+        # Many see-through layers overlap, so raise the transparency limits
+        try:
+            scene.cycles.transparent_max_bounces = max(scene.cycles.transparent_max_bounces, 96)
+        except Exception:
+            pass
+        try:
+            scene.eevee.taa_render_samples = max(scene.eevee.taa_render_samples, 96)
+        except Exception:
+            pass
+    except Exception:
+        core.remove_effect(scene, effect)
+        raise
+    return effect
+
+
+class DFX_OT_create(bpy.types.Operator):
+    bl_idname = "dfx.create"
+    bl_label = "Create Effect from Selection"
+    bl_description = ("Build the Dissolve FX effect from the selected meshes (and their mesh "
+                      "children). The originals are kept and hidden; use Show Original to edit them")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        if context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        sources = core.gather_sources(context)
+        info = core.measure(context, sources) if sources else None
+        if info is None:
+            self.report({'WARNING'}, "Select a mesh model with faces first (convert curves/text to mesh)")
+            return {'CANCELLED'}
+        scene = context.scene
+        try:
+            effect = _build_effect(context, sources, info, scene.dfx_preset)
+        except Exception as exc:
+            traceback.print_exc()
+            self.report({'ERROR'}, f"Could not build the effect: {exc}")
+            return {'CANCELLED'}
+
+        core.set_active(scene, effect)
+        try:
+            bpy.ops.object.select_all(action='DESELECT')
+        except Exception:
+            for obj in context.selected_objects:
+                obj.select_set(False)
+        try:
+            effect.select_set(True)
+            context.view_layer.objects.active = effect
+        except Exception:
+            pass
+        self.report({'INFO'}, "Effect created. Switch the viewport to Rendered shading to see it")
+        return {'FINISHED'}
+
+
+# ------------------------------------------------------------------ presets
+class DFX_OT_apply_preset(bpy.types.Operator):
+    bl_idname = "dfx.apply_preset"
+    bl_label = "Apply Preset"
+    bl_description = "Apply the selected preset's colours, glow, background and shading values"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        effect = core.active_effect(context)
+        if effect is None:
+            return {'CANCELLED'}
+        preset = presets.get_preset(context.scene.dfx_preset) or presets.get_preset(DEFAULT_PRESET)
+        if not presets.apply_look(context.scene, effect, preset):
+            self.report({'WARNING'}, "Effect materials are missing, cannot apply the preset")
+            return {'CANCELLED'}
+        core.set_active(context.scene, effect)
+        return {'FINISHED'}
+
+
+class DFX_OT_preset_save(bpy.types.Operator):
+    bl_idname = "dfx.preset_save"
+    bl_label = "Save Look as Preset"
+    bl_description = "Save the active effect's current colours and shading as a reusable user preset"
+
+    preset_name: bpy.props.StringProperty(name="Preset Name", default="My Look", maxlen=60)
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self, width=340)
+
+    def execute(self, context):
+        effect = core.active_effect(context)
+        if effect is None:
+            return {'CANCELLED'}
+        data = presets.capture_look(effect)
+        try:
+            new_id = presets.save_user_preset(self.preset_name, data)
+        except Exception as exc:
+            self.report({'ERROR'}, f"Could not save preset: {exc}")
+            return {'CANCELLED'}
+        try:
+            context.scene.dfx_preset = new_id
+        except Exception:
+            pass
+        self.report({'INFO'}, f"Preset '{self.preset_name.strip() or 'My Look'}' saved")
+        return {'FINISHED'}
+
+
+class DFX_OT_preset_delete(bpy.types.Operator):
+    bl_idname = "dfx.preset_delete"
+    bl_label = "Delete User Preset"
+    bl_description = "Delete the selected user preset from disk (built-in presets cannot be deleted)"
+
+    def execute(self, context):
+        preset_id = context.scene.dfx_preset
+        if not presets.is_user_preset(preset_id):
+            self.report({'WARNING'}, "Only user presets can be deleted")
+            return {'CANCELLED'}
+        if not presets.delete_user_preset(preset_id):
+            self.report({'WARNING'}, "Preset file could not be removed")
+            return {'CANCELLED'}
+        context.scene.dfx_preset = DEFAULT_PRESET
+        self.report({'INFO'}, "User preset deleted")
+        return {'FINISHED'}
+
+
+class DFX_OT_open_presets_folder(bpy.types.Operator):
+    bl_idname = "dfx.open_presets_folder"
+    bl_label = "Open Presets Folder"
+    bl_description = "Open the folder where user presets are stored as JSON files"
+
+    def execute(self, context):
+        try:
+            os.makedirs(presets.PRESET_DIR, exist_ok=True)
+            bpy.ops.wm.path_open(filepath=presets.PRESET_DIR)
+        except Exception:
+            self.report({'INFO'}, f"Presets folder: {presets.PRESET_DIR}")
+        return {'FINISHED'}
+
+
+# ------------------------------------------------------------------ editing helpers
+class DFX_OT_reset_shape(bpy.types.Operator):
+    bl_idname = "dfx.reset_shape"
+    bl_label = "Reset Shape Controls"
+    bl_description = "Reset every Shape, Dust and Performance control to its default value"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        effect = core.active_effect(context)
+        mod = core.get_modifier(effect)
+        ng = mod.node_group if mod else None
+        if ng is None:
+            return {'CANCELLED'}
+        for spec in geometry.GEO_CONTROLS:
+            sock = core.find_socket(ng, spec[1])
+            if sock is not None:
+                core.set_input(mod, sock, spec[2])
+        return {'FINISHED'}
+
+
+class DFX_OT_keyframe_reveal(bpy.types.Operator):
+    bl_idname = "dfx.keyframe_reveal"
+    bl_label = "Keyframe Reveal (0 to 1)"
+    bl_description = ("Animate Effect Amount from 0 (model only) at the scene start frame to "
+                      "1 (full effect) at the scene end frame")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        effect = core.active_effect(context)
+        mod = core.get_modifier(effect)
+        ng = mod.node_group if mod else None
+        if ng is None:
+            return {'CANCELLED'}
+        sock = core.find_socket(ng, geometry.GEO_BY_KEY["amount"][1])
+        if sock is None:
+            return {'CANCELLED'}
+        scene = context.scene
+        start = scene.frame_start
+        end = scene.frame_end if scene.frame_end > start else start + 48
+        core.keyframe_input(mod, sock, start, 0.0)
+        core.keyframe_input(mod, sock, end, 1.0)
+        core.set_input(mod, sock, 1.0)
+        try:
+            scene.frame_set(scene.frame_current)
+        except Exception:
+            pass
+        self.report({'INFO'}, f"Effect Amount keyframed 0 (frame {start}) to 1 (frame {end})")
+        return {'FINISHED'}
+
+
+class DFX_OT_toggle_source(bpy.types.Operator):
+    bl_idname = "dfx.toggle_source"
+    bl_label = "Show / Hide Original"
+    bl_description = ("Show the original source model in the viewport for editing (it stays hidden "
+                      "in renders), or hide it again")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        effect = core.active_effect(context)
+        if effect is None:
+            return {'CANCELLED'}
+        show = not bool(effect.get("dfx_show_source"))
+        for src in core.sources(effect):
+            try:
+                src.hide_set(not show)
+            except Exception:
+                pass
+            src.hide_render = True
+        effect["dfx_show_source"] = int(show)
+        return {'FINISHED'}
+
+
+# ------------------------------------------------------------------ camera / render
+def create_or_update_camera(context, effect):
+    scene = context.scene
+    bounds = effect.get("dfx_bounds")
+    if not bounds or len(bounds) < 6:
+        return None
+    low, high = Vector(bounds[:3]), Vector(bounds[3:])
+    extent = high - low
+    height = max(extent.z, max(extent) * 0.3)
+
+    # Include the streak crown and dust in the frame
+    mod = core.get_modifier(effect)
+    ng = mod.node_group if mod else None
+
+    def value(key):
+        sock = core.find_socket(ng, geometry.GEO_BY_KEY[key][1])
+        return core.get_input(mod, sock) if sock is not None else geometry.GEO_BY_KEY[key][2]
+
+    up, rise = value("up"), value("rise")
+    top = low.z + height * (1.0 + up * 0.95 + rise * 0.9 + 0.06)
+    low = low.copy()
+    high = high.copy()
+    high.z = max(high.z, top)
+    target = (low + high) / 2
+    radius = (high - low).length / 2
+
+    uid = effect.get("dfx_uid")
+    camera = core.parts(effect)["camera"]
+    if camera is None:
+        data = bpy.data.cameras.new("DFX Camera")
+        camera = bpy.data.objects.new("DFX Camera", data)
+        core.tag(camera, uid, core.ROLE_CAMERA)
+        core.tag(data, uid, core.ROLE_CAMERA)
+        scene.collection.objects.link(camera)
+    data = camera.data
+    data.lens = 110
+    data.sensor_fit = 'VERTICAL'
+    data.sensor_height = 36
+    distance = radius * 1.05 / math.tan(math.atan(18.0 / data.lens) * 0.82)
+    data.clip_start, data.clip_end = distance / 1000.0, distance * 10.0
+    direction = Vector((0.62, -0.72, 0.34)).normalized()
+    camera.location = target + direction * distance
+    camera.rotation_euler = (-direction).to_track_quat('-Z', 'Y').to_euler()
+    scene.camera = camera
+    scene.render.resolution_x = 1200
+    scene.render.resolution_y = 1600
+    scene.render.resolution_percentage = 100
+    return camera
+
+
+class DFX_OT_camera(bpy.types.Operator):
+    bl_idname = "dfx.camera"
+    bl_label = "Frame Poster Camera"
+    bl_description = "Create or update the 3/4 portrait camera and frame the effect in 1200x1600"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        effect = core.active_effect(context)
+        if effect is None:
+            return {'CANCELLED'}
+        if create_or_update_camera(context, effect) is None:
+            self.report({'WARNING'}, "This effect has no stored bounds; recreate it")
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+class DFX_OT_render_setup(bpy.types.Operator):
+    bl_idname = "dfx.render_setup"
+    bl_label = "Apply Poster Render Setup"
+    bl_description = ("Set up EEVEE, a 1200x1600 frame, high transparency quality, the Standard "
+                      "colour view and the poster camera")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        effect = core.active_effect(context)
+        if effect is None:
+            return {'CANCELLED'}
+        scene = context.scene
+        try:
+            scene.render.engine = core.eevee_engine()
+        except Exception:
+            pass
+        scene.render.resolution_x = 1200
+        scene.render.resolution_y = 1600
+        scene.render.resolution_percentage = 100
+        scene.render.film_transparent = False
+        try:
+            scene.eevee.taa_render_samples = max(scene.eevee.taa_render_samples, 96)
+        except Exception:
+            pass
+        try:
+            scene.cycles.transparent_max_bounces = max(scene.cycles.transparent_max_bounces, 96)
+        except Exception:
+            pass
+        presets.apply_view(scene)
+        create_or_update_camera(context, effect)
+        self.report({'INFO'}, f"Poster render setup applied ({scene.render.engine})")
+        return {'FINISHED'}
+
+
+# ------------------------------------------------------------------ remove
+class DFX_OT_remove(bpy.types.Operator):
+    bl_idname = "dfx.remove"
+    bl_label = "Remove Effect"
+    bl_description = ("Delete the effect, its materials, glow and node group, and show the "
+                      "original model again")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        effect = core.active_effect(context)
+        if effect is None:
+            return {'CANCELLED'}
+        core.remove_effect(context.scene, effect)
+        return {'FINISHED'}
+
+
+CLASSES = (
+    DFX_OT_create,
+    DFX_OT_apply_preset,
+    DFX_OT_preset_save,
+    DFX_OT_preset_delete,
+    DFX_OT_open_presets_folder,
+    DFX_OT_reset_shape,
+    DFX_OT_keyframe_reveal,
+    DFX_OT_toggle_source,
+    DFX_OT_camera,
+    DFX_OT_render_setup,
+    DFX_OT_remove,
+)

@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.pyo
+.idea/
+.vscode/
+*.blend1
+*.blend
+
+# Local reference material (inspiration images are not redistributed)
+internal/

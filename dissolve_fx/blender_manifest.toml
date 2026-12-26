@@ -1,0 +1,18 @@
+schema_version = "1.0.0"
+id = "dissolve_fx"
+version = "4.0.0"
+name = "Dissolve FX"
+tagline = "Pixel-sort streaks, point-cloud dust and glow for any mesh"
+maintainer = "Dissolve FX Contributors"
+type = "add-on"
+
+blender_version_min = "4.2.0"
+license = ["SPDX:GPL-3.0-or-later"]
+tags = ["3D View", "Geometry Nodes", "Material", "Render"]
+
+[build]
+paths_exclude_pattern = [
+  "__pycache__/**",
+  "*.pyc",
+  ".git/**",
+]
