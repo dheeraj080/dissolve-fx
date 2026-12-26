@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Dissolve FX",
     "author": "Dissolve FX Contributors",
-    "version": (4, 0, 0),
+    "version": (4, 1, 0),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar (N) > Dissolve FX",
     "description": "Pixel-sort streaks, point-cloud dust and floor glow for any mesh model",
@@ -23,9 +23,11 @@ def register():
     )
     for cls in CLASSES:
         bpy.utils.register_class(cls)
+    core.register_handlers()
 
 
 def unregister():
+    core.unregister_handlers()
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)
     if hasattr(bpy.types.Scene, "dfx_preset"):

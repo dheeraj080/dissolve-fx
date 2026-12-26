@@ -1,5 +1,19 @@
 # Changelog
 
+## 4.1.0 — Correctness & robustness
+
+- **Dust and spark counts are now real counts:** points are distributed only over the upper/lower mesh region, so requested counts are no longer reduced by the area of the other region.
+- **Model colour ramp covers the full model again:** solid-model colours map across the whole 0–1 height instead of stopping at ~0.54 of the ramp.
+- **Per-effect background worlds:** presets no longer overwrite another effect's background. The active effect's world is made current by Apply Preset, Camera, Render Setup, or the new **Show This Effect's Background** button; Remove Effect falls back to a remaining effect's world.
+- **Safer cleanup:** manually deleting an effect object automatically restores its source objects and removes generated parts; copying the effect object no longer creates two owners sharing the same data.
+- **Reliable modifier lookup:** the DFX modifier is found by its UID tags, so adding/reordering other Geometry Nodes modifiers no longer redirects the panel or keyframes.
+- **Hardened user presets:** atomic JSON writes, valid-JSON-but-malformed files no longer block saving, and delete paths are validated.
+- **Instanced particles:** streaks, dust and sparks are kept as Geometry Nodes instances instead of being realized into mesh geometry. Their materials read the per-instance flags (`fx_dot`, `fx_dust`, `fx_spark`) from the instancer, and the streak fade (`fx_t`) from the instance geometry, so render memory no longer grows with the vertex count of every particle.
+- **Refresh Bounds & Camera:** a new operator re-measures the source objects after they are edited, moved or scaled and rebuilds the node group and materials in place, updating grids, gradients, glow plane and camera while keeping controls, keyframes and the painted look.
+- **Works on Blender 4.2 LTS:** modifier input changes on the Blender 4.x ID-property layout now tag the object so evaluated Geometry Nodes update immediately; the EEVEE engine identifier is detected by assignment instead of a static enum; and startup registration no longer touches restricted `bpy.data` (orphan cleanup runs from `load_post`).
+- **CI matrix:** a GitHub Actions workflow builds, validates and runs the headless suite on Blender 4.2.0, 4.5.0 and 5.3.0.
+- **Tests:** 26 headless tests, adding real particle-count checks, ramp-range checks, modifier ordering, per-effect worlds and the background button, preset hardening, orphan cleanup, duplicate protection, extreme camera framing, instanced-particle structure, Refresh Bounds round-trip checks (including Edit Mode and hidden sources) and restricted-startup registration. The suite passes on Blender 4.2.0 LTS and 5.3.0.
+
 ## 4.0.0 — Product release (extension package)
 
 - Repackaged as a Blender 4.2+ extension (`dissolve_fx/` + `blender_manifest.toml`, built to `dist/dissolve_fx-4.0.0.zip`).

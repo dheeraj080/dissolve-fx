@@ -92,14 +92,19 @@ class Tree:
 
 
 # ---------------------------------------------------------------- materials
-def new_material(name, uid, role):
-    mat = bpy.data.materials.new(name)
+def _reset_material(mat):
     mat.use_nodes = True
     mat.node_tree.nodes.clear()
     if hasattr(mat, "surface_render_method"):
         mat.surface_render_method = 'DITHERED'
+    return Tree(mat.node_tree)
+
+
+def new_material(name, uid, role):
+    mat = bpy.data.materials.new(name)
+    tree = _reset_material(mat)
     core.tag(mat, uid, role)
-    return mat, Tree(mat.node_tree)
+    return mat, tree
 
 
 def finish_material(t, color, alpha):
@@ -127,10 +132,11 @@ def _mist(t, local):
                  interpolation_type='SMOOTHSTEP')
 
 
-def make_model_material(name, uid, zmin, height):
-    mat, t = new_material(name, uid, core.ROLE_MAT_MODEL)
+def _build_model_material(mat, zmin, height):
+    t = Tree(mat.node_tree)
     local = _height_nodes(t, zmin, height)
-    ramp = t.node("ShaderNodeValToRGB", {0: t.math('DIVIDE', local, 1.85)},
+    # The model spans local 0..1, so every stop on its ramp is reachable.
+    ramp = t.node("ShaderNodeValToRGB", {0: local},
                   name="ramp", label="Model Colours")
     bright = t.value("bright", "Brightness", 1.0, "Brightness of the solid model and streaks.")
     alpha = _mist(t, local)
@@ -147,8 +153,19 @@ def make_model_material(name, uid, zmin, height):
     return mat
 
 
-def make_streak_material(name, uid, zmin, height):
-    mat, t = new_material(name, uid, core.ROLE_MAT_STREAK)
+def make_model_material(name, uid, zmin, height):
+    mat, _ = new_material(name, uid, core.ROLE_MAT_MODEL)
+    return _build_model_material(mat, zmin, height)
+
+
+def rebuild_model_material(mat, zmin, height):
+    """Refill an existing model material in place with new height constants."""
+    _reset_material(mat)
+    return _build_model_material(mat, zmin, height)
+
+
+def _build_streak_material(mat, zmin, height):
+    t = Tree(mat.node_tree)
     local = _height_nodes(t, zmin, height)
     ramp = t.node("ShaderNodeValToRGB", {0: t.math('DIVIDE', local, 1.85)},
                   name="ramp", label="Streak Colours")
@@ -156,11 +173,15 @@ def make_streak_material(name, uid, zmin, height):
     bright = t.value("bright", "Brightness", 1.0)
     alpha = _mist(t, local)
 
+    # fx_t lives on the streak box vertices (geometry domain). The particle flags
+    # live on the scatter points, which become the GN instances' "Instancer"
+    # attributes now that dust/sparks/streaks are kept instanced.
     along = t.out("ShaderNodeAttribute", output=2, attribute_name="fx_t")
     tail = t.math('POWER', t.math('SUBTRACT', 1.0, along), 0.8)
     opacity = t.value("opacity", "Streak Opacity", 0.75,
                       "Opacity at the base of each streak. The tip always fades out.")
-    kind = t.out("ShaderNodeAttribute", output=2, attribute_name="fx_dot")
+    kind = t.out("ShaderNodeAttribute", output=2, attribute_name="fx_dot",
+                 attribute_type='INSTANCER')
     body = t.math('MULTIPLY', tail, opacity)
     body = t.math('MAXIMUM', body, kind)  # dots stay solid
     alpha = t.math('MULTIPLY', body, alpha)
@@ -168,17 +189,30 @@ def make_streak_material(name, uid, zmin, height):
     # Dust keeps a deep, readable colour instead of following the streak ramp
     dust_rgb = t.node("ShaderNodeRGB", name="dust_color", label="Dust Colour")
     dust_rgb.outputs[0].default_value = linear("#1d2f8f")
-    dust = t.out("ShaderNodeAttribute", output=2, attribute_name="fx_dust")
+    dust = t.out("ShaderNodeAttribute", output=2, attribute_name="fx_dust",
+                 attribute_type='INSTANCER')
     ramp_color = t.out("ShaderNodeMix",
                        {"Factor": dust, "A": ramp.outputs["Color"], "B": dust_rgb.outputs[0]},
                        data_type='RGBA')
 
     color = t.out("ShaderNodeVectorMath", {0: ramp_color, "Scale": bright}, operation='SCALE')
-    spark = t.out("ShaderNodeAttribute", output=2, attribute_name="fx_spark")
+    spark = t.out("ShaderNodeAttribute", output=2, attribute_name="fx_spark",
+                  attribute_type='INSTANCER')
     color = t.out("ShaderNodeMix", {"Factor": spark, "A": color, "B": (1.0, 0.72, 0.5, 1.0)},
                   data_type='RGBA')
     finish_material(t, color, alpha)
     return mat
+
+
+def make_streak_material(name, uid, zmin, height):
+    mat, _ = new_material(name, uid, core.ROLE_MAT_STREAK)
+    return _build_streak_material(mat, zmin, height)
+
+
+def rebuild_streak_material(mat, zmin, height):
+    """Refill an existing streak material in place with new height constants."""
+    _reset_material(mat)
+    return _build_streak_material(mat, zmin, height)
 
 
 def make_glow_material(name, uid, color):
@@ -195,15 +229,30 @@ def make_glow_material(name, uid, color):
     return mat
 
 
+def _glow_quad(sx, sy):
+    return [(-sx, -sy, 0), (sx, -sy, 0), (sx, sy, 0), (-sx, sy, 0)], [], [(0, 1, 2, 3)]
+
+
 def make_glow_object(name, mat, center, sx, sy, z, uid):
     mesh = bpy.data.meshes.new(name)
-    mesh.from_pydata([(-sx, -sy, 0), (sx, -sy, 0), (sx, sy, 0), (-sx, sy, 0)], [], [(0, 1, 2, 3)])
+    verts, edges, faces = _glow_quad(sx, sy)
+    mesh.from_pydata(verts, edges, faces)
     mesh.materials.append(mat)
     core.tag(mesh, uid, core.ROLE_MESH_GLOW)
     obj = bpy.data.objects.new(name, mesh)
     obj.location = (center.x, center.y, z)
     core.tag(obj, uid, core.ROLE_GLOW)
     return obj
+
+
+def update_glow_object(glow, center, sx, sy, z):
+    """Resize and move an existing glow plane to follow refreshed bounds."""
+    mesh = glow.data
+    verts, edges, faces = _glow_quad(sx, sy)
+    mesh.clear_geometry()
+    mesh.from_pydata(verts, edges, faces)
+    mesh.update()
+    glow.location = (center.x, center.y, z)
 
 
 def link_look_drivers(streak_mat, model_mat):

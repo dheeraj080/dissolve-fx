@@ -3,15 +3,16 @@
 Turn any mesh model into a poster-style **pixel-sort / point-cloud dissolve**: vertical streaks
 that are warm at the base and indigo at the crown, a rising cloud of dusty dots, sparks, a soft
 floor glow and a light studio background — all rendered with Geometry Nodes and non-destructive
-materials.
+materials. Particles stay as lightweight instances, so even very large streak and dust counts
+remain practical to render.
 
 | | |
 |---|---|
-| **Version** | 4.0.0 |
-| **Blender** | 4.2 or newer (developed and tested on 5.3) |
+| **Version** | 4.1.0 |
+| **Blender** | 4.2 or newer (tested on 4.2.0 LTS and 5.3; CI also covers 4.5) |
 | **Type** | Blender Extension (add-on) |
 | **License** | GPL-3.0-or-later |
-| **Install file** | `dist/dissolve_fx-4.0.0.zip` |
+| **Install file** | `dist/dissolve_fx-4.1.0.zip` |
 
 ![Dissolve FX preview](preview.png)
 
@@ -26,19 +27,19 @@ materials.
 
 1. Open Blender → **Edit → Preferences → Add-ons**.
 2. Click the **⌄** menu (top-right of the Add-ons list) → **Install from Disk…**
-3. Select `dist/dissolve_fx-4.0.0.zip`.
+3. Select `dist/dissolve_fx-4.1.0.zip`.
 4. Make sure **Dissolve FX** is enabled (tick the checkbox). You can also install it from the
    command line:
 
    ```bash
-   blender --command extension install-file -r user_default -e dist/dissolve_fx-4.0.0.zip
+   blender --command extension install-file -r user_default -e dist/dissolve_fx-4.1.0.zip
    ```
 
 5. In the 3D Viewport press **N** and open the **Dissolve FX** tab in the sidebar.
 
 > Building from source: run `python build.py` in the project root to regenerate
-> `dist/dissolve_fx-4.0.0.zip`, then validate it with
-> `blender --command extension validate dist/dissolve_fx-4.0.0.zip`.
+> `dist/dissolve_fx-4.1.0.zip`, then validate it with
+> `blender --command extension validate dist/dissolve_fx-4.1.0.zip`.
 
 ---
 
@@ -81,7 +82,7 @@ object). You can edit them in the add-on panel *or* directly in the Modifier tab
 | **Dust Size** | 0–10 | Radius of the dust dots. |
 | **Dust Height** | 0–5 | How high the dust cloud rises (fraction of model height). |
 | **Spark Count** | 0–100 000 | Small bright warm dots on the lower part of the model. |
-| **Viewport Density** | 0–1 | Fraction of streaks and dust kept in the viewport for a responsive scene. **Renders always use the full counts.** |
+| **Viewport Density** | 0–1 | Fraction of streaks, dust and sparks kept in the viewport for a responsive scene. **Renders always use the full counts.** |
 
 **Keyframing made easy:** *Keyframe Reveal (0 to 1) at Scene Range* inserts two keys on
 **Effect Amount** — 0 at the scene start frame and 1 at the scene end frame. Press play or render
@@ -91,6 +92,11 @@ the animation to see the effect assemble itself. Combine it with **Erode Model T
 ### 3.2 Dust & Sparks
 
 Grouped in their own sub-panel: **Dust Count**, **Dust Size**, **Dust Height**, **Spark Count**.
+Dust is scattered over the upper part of the model and sparks over the lower part, so each count
+is the number of points actually placed (not a count spread over the whole model and mostly
+discarded). Streaks, dust and sparks are kept as **Geometry Nodes instances** of a tiny box or
+icosphere; the effect’s material reads their per-instance flags in the shader instead of
+realizing every particle into mesh geometry, which keeps render memory low.
 
 ### 3.3 Colours & Look
 
@@ -134,21 +140,37 @@ Presets are stored in Blender’s user configuration folder under `dissolve_fx/p
 - **Show Original** unhides the source model in the viewport for live editing (it stays hidden in
   renders). Edits to the source mesh update the effect immediately because Geometry Nodes reads
   it live. Click **Hide Original** when you are done.
+- **Refresh Bounds & Camera** re-measures the source objects after you reshape, move or scale
+  them and rebuilds the generated node group and materials **in place**, updating the grids,
+  gradients, glow plane and poster camera. Shape controls, keyframes and the painted look
+  (colours, sliders, background) are kept. Use it whenever the overall size or position of the
+  model changed and the glow plane or camera framing should follow. Custom shader-node edits
+  made by hand in the generated materials are reset to the generated tree.
 
 ### 3.6 Multiple effects
 
 You can create several effects in one scene. Every effect gets its own uniquely named node group,
-materials, glow plane, source collection and camera; deleting one never touches another.
+materials, glow plane, source collection, camera and **background world**; deleting one never
+touches another. A scene can only show one background at a time: **Apply Preset**, **Camera**,
+**Render Setup**, or **Show This Effect’s Background** in the Colours & Look panel makes the active
+effect’s world current. Removing an effect falls back to another remaining effect’s world.
+
+Create additional effects with **New Effect from Selection**. Copying the generated effect object
+by hand is not a supported way to make a second effect; duplicate effect objects are discarded
+automatically so two objects can never share and corrupt the same generated data.
 
 ### 3.7 Robustness
 
 Generated datablocks remember which effect they belong to through internal tags, not names. You
 can rename the effect object, materials, node group or collection (or move them between
-collections) and the panel keeps working. If you delete a material or the modifier by hand, the
-panel degrades gracefully instead of breaking.
+collections) and the panel keeps working. Adding other Geometry Nodes modifiers to the effect
+object does not redirect the panel or keyframes. If you delete a material or the modifier by hand,
+the panel degrades gracefully instead of breaking.
 
-**Remove Effect** deletes the effect object, node group, materials, glow plane and source
-collection, and restores each source object’s previous visibility and state.
+**Remove Effect** deletes the effect object, node group, materials, glow plane, world and source
+collection, and restores each source object’s previous visibility and state. If the effect object
+is deleted manually, the add-on detects it, restores the hidden originals and removes the orphaned
+generated data automatically.
 
 ---
 
@@ -181,6 +203,8 @@ collection, and restores each source object’s previous visibility and state.
 1. Click **Show Original**.
 2. Edit/sculpt/apply modifiers to the original mesh.
 3. Click **Hide Original**; the effect already reflects your changes.
+4. If you moved or resized the model, click **Refresh Bounds & Camera** so the glow plane and
+   camera framing follow the new outline.
 
 ---
 
@@ -194,10 +218,11 @@ dissolve_fx/                  ← the extension package (this is what gets zippe
   materials.py                ← model / streak+dust / glow shader trees, colour helpers, drivers
   geometry.py                 ← Geometry Nodes tree + control definitions
   presets.py                  ← built-in presets, user JSON presets, apply/capture look, world/view
-  operators.py                ← create, presets, camera, render setup, keyframes, toggle, remove
+  operators.py                ← create, presets, camera, refresh bounds, keyframes, toggle, remove
   ui.py                       ← sidebar panels (draw functions separated for testability)
-build.py                      ← builds dist/dissolve_fx-4.0.0.zip
-tests/test_addon.py           ← headless test-suite (16 tests)
+.github/workflows/tests.yml   ← CI: builds, validates and tests on Blender 4.2, 4.5 and 5.3
+build.py                      ← builds dist/dissolve_fx-4.1.0.zip
+tests/test_addon.py           ← headless test-suite (26 tests)
 dist/                         ← built, validated install archive
 legacy/blender_v3.py          ← previous single-file add-on (3.1), kept for reference
 preview.png                   ← example render of the add-on
@@ -215,26 +240,36 @@ blender --background --factory-startup --python tests/test_addon.py
 
 # 2. Build and validate the extension
 python build.py
-blender --command extension validate dist\dissolve_fx-4.0.0.zip
+blender --command extension validate dist\dissolve_fx-4.1.0.zip
 
 # 3. End-to-end install test (optional, isolated user folder)
-blender --command extension install-file -r user_default -e dist\dissolve_fx-4.0.0.zip
+blender --command extension install-file -r user_default -e dist\dissolve_fx-4.1.0.zip
 ```
 
-The test-suite covers registration, creation, modifier inputs, driver sync, geometry controls
-(Effect Amount, Viewport Density, Erosion), built-in and user presets, camera framing, render
-setup, keyframe animation, Show Original, rename/missing-part robustness, panel draw functions,
-multiple effects, cleanup, invalid input, preset sanitising and a `.blend` save/reload round trip.
+The test-suite covers registration (including restricted startup data), creation, modifier inputs
+and modifier ordering, driver sync,
+geometry controls (Effect Amount, Viewport Density, Erosion), real dust/spark point counts,
+instanced particles (instance counts, per-instance shader flags, no polygon growth), full-range
+model colour mapping, built-in and user presets (including malformed files, atomic writes and
+delete-path safety), per-effect worlds and the background button, camera framing at extreme
+lengths, Refresh Bounds (including preserved controls, keyframes and look), render setup,
+keyframe animation, Show Original, rename/missing-part robustness, panel draw functions, multiple
+effects, manual-delete orphan cleanup, duplicate protection, invalid input and a `.blend`
+save/reload round trip.
 
 ### Compatibility notes
 
 - Modifier inputs are accessed through helper functions in `core.py` that support both the
   Blender 4.x modifier ID-property layout (`modifier["Socket_x"]`) and the Blender 5.3
-  `modifier.properties.inputs.Socket_x.value` layout.
-- The EEVEE engine identifier is detected at runtime (`BLENDER_EEVEE_NEXT` on 4.2–4.5,
-  `BLENDER_EEVEE` on 5.x).
-- Developed and fully tested on Blender 5.3.0. The 4.2–5.2 paths follow the documented APIs but
-  were not executed in this environment.
+  `modifier.properties.inputs.Socket_x.value` layout. On 4.x a programmatic input write also tags
+  the object so evaluated Geometry Nodes update immediately and refresh bounds correctly.
+- The EEVEE engine identifier is detected at runtime by trying the assignment
+  (`BLENDER_EEVEE_NEXT` on 4.2–4.5, `BLENDER_EEVEE` on 5.x), rather than trusting a static enum.
+- Extension registration tolerates Blender’s restricted startup data context: orphan cleanup runs
+  after file load instead of during registration, so enabling the add-on on startup cannot fail.
+- Verified with the full 26-test headless suite on **Blender 4.2.0 LTS** and **Blender 5.3.0**
+  (Windows). `.github/workflows/tests.yml` runs the same build, extension validation and suite on
+  Blender 4.2.0, 4.5.0 and 5.3.0 on Linux for every push and pull request.
 
 ---
 

@@ -34,26 +34,34 @@ GEO_CONTROLS = (
     ("sparks", "Spark Count", 500.0, 0.0, 100000.0, 'NONE',
      "Small bright warm dots scattered over the lower part of the model."),
     ("viewport", "Viewport Density", 0.3, 0.0, 1.0, 'FACTOR',
-     "Fraction of streaks and dust kept in the viewport. Renders always use the full counts."),
+     "Fraction of streaks, dust and sparks kept in the viewport. Renders always use the full counts."),
 )
 GEO_BY_KEY = {spec[0]: spec for spec in GEO_CONTROLS}
 
 
-def build_tree(name, collection, info, solid_mat, streak_mat, uid):
-    ng = bpy.data.node_groups.new(name, "GeometryNodeTree")
-    ng.is_modifier = True
-    core.tag(ng, uid, core.ROLE_NODES)
+def build_tree(name, collection, info, solid_mat, streak_mat, uid, ng=None):
+    """Create the DFX geometry tree, or rebuild an existing group's nodes in place.
 
-    ng.interface.new_socket(name="Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
-    for key, label, default, low, high, subtype, description in GEO_CONTROLS:
-        sock = ng.interface.new_socket(name=label, in_out='INPUT', socket_type='NodeSocketFloat',
-                                       description=description)
-        sock.default_value = default
-        sock.min_value = low
-        sock.max_value = high
-        if subtype != 'NONE':
-            sock.subtype = subtype
-    ng.interface.new_socket(name="Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
+    Rebuilding in place keeps the node group identity, its interface sockets and
+    therefore modifier input values/keyframes when bounds are refreshed.
+    """
+    if ng is None:
+        ng = bpy.data.node_groups.new(name, "GeometryNodeTree")
+        ng.is_modifier = True
+        core.tag(ng, uid, core.ROLE_NODES)
+
+        ng.interface.new_socket(name="Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
+        for key, label, default, low, high, subtype, description in GEO_CONTROLS:
+            sock = ng.interface.new_socket(name=label, in_out='INPUT', socket_type='NodeSocketFloat',
+                                           description=description)
+            sock.default_value = default
+            sock.min_value = low
+            sock.max_value = high
+            if subtype != 'NONE':
+                sock.subtype = subtype
+        ng.interface.new_socket(name="Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
+    else:
+        ng.nodes.clear()
 
     t = Tree(ng)
     group_in = t.node("NodeGroupInput")
@@ -72,6 +80,8 @@ def build_tree(name, collection, info, solid_mat, streak_mat, uid):
         z = t.out("ShaderNodeSeparateXYZ", {0: position()}, output=2)
         return t.math('DIVIDE', t.math('SUBTRACT', z, zmin), height)
 
+    local = local_height()  # one shared 0..1 height field, evaluated in each consumer's domain
+
     def random(low, high, salt):
         return t.out("FunctionNodeRandomValue",
                      {"Min": low, "Max": high, "Seed": t.math('ADD', v["seed"], salt)},
@@ -88,10 +98,22 @@ def build_tree(name, collection, info, solid_mat, streak_mat, uid):
         return t.out("GeometryNodeSwitch",
                      {"Switch": is_viewport, "False": base, "True": scaled}, input_type='FLOAT')
 
-    def scatter(base, salt):
-        density = t.math('DIVIDE', scaled_count(base), area)
+    def region_area(geo):
+        """Surface area of a mesh region, measured in the face domain."""
+        stat = t.node("GeometryNodeAttributeStatistic", {"Geometry": geo},
+                      data_type='FLOAT', domain='FACE')
+        ng.links.new(t.out("GeometryNodeInputMeshFaceArea"), stat.inputs["Attribute"])
+        return stat.outputs["Sum"]
+
+    def scatter(base, salt, target_mesh, target_area):
+        # Distribute over the target region only, so the requested count is the
+        # number of points actually kept (not a count spread over the whole model
+        # and then mostly discarded by a height filter).
+        density = t.math('DIVIDE', scaled_count(base),
+                         t.math('MAXIMUM', target_area, 1e-9))
         points = t.out("GeometryNodeDistributePointsOnFaces",
-                       {"Mesh": mesh, "Density": density, "Seed": t.math('ADD', v["seed"], salt)})
+                       {"Mesh": target_mesh, "Density": density,
+                        "Seed": t.math('ADD', v["seed"], salt)})
         # Snap X/Y onto a grid: this gives the aligned "pixel column" look
         cell = t.math('MULTIPLY', v["spacing"], size * 0.011)
         step = t.out("ShaderNodeCombineXYZ", {0: cell, 1: cell, 2: size * 0.0005})
@@ -107,10 +129,22 @@ def build_tree(name, collection, info, solid_mat, streak_mat, uid):
         return t.out("GeometryNodeSeparateGeometry", {"Geometry": geo, "Selection": keep},
                      domain='POINT')
 
+    # Split faces once so dust/scatter regions have known areas for exact counts.
+    face_above = t.out("FunctionNodeCompare", {0: local, 1: v["split"]},
+                       data_type='FLOAT', operation='GREATER_THAN')
+    regions = t.node("GeometryNodeSeparateGeometry",
+                     {"Geometry": mesh, "Selection": face_above}, domain='FACE')
+    mesh_above = regions.outputs["Selection"]
+    mesh_below = regions.outputs["Inverted"]
+    area_above = region_area(mesh_above)
+    area_below = region_area(mesh_below)
+
     def instance(points, shape, scale):
-        inst = t.out("GeometryNodeInstanceOnPoints",
+        # Keep particles instanced: the source shapes are tiny and their material
+        # reads instance attributes in the shader. Realizing them would multiply
+        # the geometry by every box / icosphere and dominate render memory.
+        return t.out("GeometryNodeInstanceOnPoints",
                      {"Points": points, "Instance": shape, "Scale": scale})
-        return t.out("GeometryNodeRealizeInstances", {0: inst})
 
     is_viewport = t.out("GeometryNodeIsViewport")
 
@@ -118,10 +152,11 @@ def build_tree(name, collection, info, solid_mat, streak_mat, uid):
     cube = t.out("GeometryNodeMeshCube", {"Size": (1.0, 1.0, 1.0)})
     box = t.out("GeometryNodeTransform", {"Geometry": cube, "Translation": (0.0, 0.0, 0.5)})
     box = store(box, "fx_t", t.out("ShaderNodeSeparateXYZ", {0: position()}, output=2))
+    box = t.out("GeometryNodeSetMaterial", {"Geometry": box, "Material": streak_mat})
 
     # --- streaks
-    points = cull(scatter(v["streaks"], 0.0), 3.0)
-    above = t.out("FunctionNodeCompare", {0: local_height(), 1: v["split"]},
+    points = cull(scatter(v["streaks"], 0.0, mesh, area), 3.0)
+    above = t.out("FunctionNodeCompare", {0: local, 1: v["split"]},
                   data_type='FLOAT', operation='GREATER_THAN')
     width = t.math('MULTIPLY', v["width"], size * 0.0032)
     streaks = []
@@ -131,17 +166,17 @@ def build_tree(name, collection, info, solid_mat, streak_mat, uid):
         r = t.math('POWER', random(0.0, 1.0, salt), 1.6 if upward else 0.7)
         length = t.math('MULTIPLY', t.math('MULTIPLY', r, v["up" if upward else "down"]), height)
         if not upward:  # do not run far below the floor
-            room = t.math('MULTIPLY', t.math('ADD', local_height(), 0.12), height)
+            room = t.math('MULTIPLY', t.math('ADD', local, 0.12), height)
             length = t.math('MULTIPLY', t.math('MINIMUM', length, room), -1.0)
         scale = t.out("ShaderNodeCombineXYZ", {0: width, 1: width, 2: length})
         streaks.append(instance(chosen, box, scale))
 
     # --- dust and sparks
     ball = t.out("GeometryNodeMeshIcoSphere", {"Radius": 1.0, "Subdivisions": 1})
+    ball = t.out("GeometryNodeSetMaterial", {"Geometry": ball, "Material": streak_mat})
     dot = t.math('MULTIPLY', v["dust_size"], size * 0.0027)
 
-    top = cull(scatter(v["dust"], 37.0), 39.0)
-    top = select(top, above)
+    top = cull(scatter(v["dust"], 37.0, mesh_above, area_above), 39.0)
     lift = t.math('POWER', random(0.0, 1.0, 41.0), 1.3)
     offset = t.math('MULTIPLY', t.math('MULTIPLY', lift, v["rise"]), height)
     top = t.out("GeometryNodeSetPosition",
@@ -150,16 +185,17 @@ def build_tree(name, collection, info, solid_mat, streak_mat, uid):
                     t.math('SUBTRACT', 1.0, t.math('MULTIPLY', lift, 0.5)))
     # a few dust grains get a warm tint, like the speckles in the reference
     top = store(top, "fx_spark", t.math('POWER', random(0.0, 1.0, 47.0), 6.0))
-    dust = store(instance(top, ball, radius), "fx_dot", 1.0)
-    dust = store(dust, "fx_dust", 1.0)
+    top = store(top, "fx_dot", 1.0)
+    top = store(top, "fx_dust", 1.0)
+    dust = instance(top, ball, radius)
 
-    low = cull(scatter(v["sparks"], 53.0), 57.0)
-    low = select(low, t.out("FunctionNodeBooleanMath", {0: above}, operation='NOT'))
+    low = cull(scatter(v["sparks"], 53.0, mesh_below, area_below), 57.0)
+    low = store(low, "fx_dot", 1.0)
+    low = store(low, "fx_spark", 1.0)
     sparks = instance(low, ball, t.math('MULTIPLY', dot, random(0.5, 1.0, 59.0)))
-    sparks = store(store(sparks, "fx_dot", 1.0), "fx_spark", 1.0)
 
     # --- solid model, optionally eroded towards the top
-    chance = t.math('MULTIPLY', t.math('POWER', t.math('MAXIMUM', local_height(), 0.0), 2.0),
+    chance = t.math('MULTIPLY', t.math('POWER', t.math('MAXIMUM', local, 0.0), 2.0),
                     v["erosion"])
     gone = t.out("FunctionNodeCompare", {0: random(0.0, 1.0, 71.0), 1: chance},
                  data_type='FLOAT', operation='LESS_THAN')
@@ -169,12 +205,10 @@ def build_tree(name, collection, info, solid_mat, streak_mat, uid):
     particles = t.node("GeometryNodeJoinGeometry")
     for geo in streaks + [dust, sparks]:
         ng.links.new(geo, particles.inputs[0])
-    particles = t.out("GeometryNodeSetMaterial",
-                      {"Geometry": particles.outputs[0], "Material": streak_mat})
 
     join = t.node("GeometryNodeJoinGeometry")
     ng.links.new(solid, join.inputs[0])
-    ng.links.new(particles, join.inputs[0])
+    ng.links.new(particles.outputs[0], join.inputs[0])
     t.node("NodeGroupOutput", {0: join.outputs[0]})
     t.arrange()
     return ng

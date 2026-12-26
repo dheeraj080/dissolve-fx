@@ -54,6 +54,7 @@ BUILTIN_PRESETS = {
 LOOK_KEYS = ("streak", "model", "background", "glow", "dust", "opacity", "bright", "fade",
              "glow_strength")
 _HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_VALID_STEM_RE = re.compile(r"^[a-z0-9_]{1,64}$")
 _USER_PREFIX = "USER:"
 
 
@@ -190,21 +191,43 @@ def save_user_preset(name, data, description="User preset"):
                 existing = json.load(handle)
         except Exception:
             existing = {}
-        if str(existing.get("name", "")).strip().lower() == name.lower():
+        if (isinstance(existing, dict)
+                and str(existing.get("name", "")).strip().lower() == name.lower()):
             break  # same name: overwrite the existing preset
         candidate = f"{stem}_{counter}"
         counter += 1
     payload = {"name": name, "description": description, "version": 1}
     payload.update(data)
-    with open(os.path.join(PRESET_DIR, candidate + ".json"), "w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2)
+    target = os.path.join(PRESET_DIR, candidate + ".json")
+    temp_path = None
+    try:
+        fd, temp_path = tempfile.mkstemp(prefix=f".{candidate}.", suffix=".tmp",
+                                         dir=PRESET_DIR)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2)
+            handle.flush()
+            try:
+                os.fsync(handle.fileno())
+            except OSError:
+                pass
+        os.replace(temp_path, target)
+    except Exception:
+        if temp_path:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+        raise
     return item_id(candidate)
 
 
 def delete_user_preset(preset_id):
     if not is_user_preset(preset_id):
         return False
-    path = os.path.join(PRESET_DIR, preset_id[len(_USER_PREFIX):] + ".json")
+    stem = preset_id[len(_USER_PREFIX):]
+    if not _VALID_STEM_RE.match(stem):
+        return False
+    path = os.path.join(PRESET_DIR, stem + ".json")
     try:
         os.remove(path)
         return True
@@ -213,18 +236,18 @@ def delete_user_preset(preset_id):
 
 
 # ------------------------------------------------------------------ world / view
-def _world_background(scene):
-    if scene.world is None:
-        scene.world = bpy.data.worlds.new("World")
-    world = scene.world
+def _world_background(world):
+    if world is None:
+        return None
     world.use_nodes = True
-    background = next((n for n in world.node_tree.nodes if n.type == 'BACKGROUND'), None)
+    tree = world.node_tree
+    background = next((n for n in tree.nodes if n.type == 'BACKGROUND'), None)
     if background is None:
-        background = world.node_tree.nodes.new("ShaderNodeBackground")
-        output = next((n for n in world.node_tree.nodes if n.type == 'OUTPUT_WORLD'), None)
+        background = tree.nodes.new("ShaderNodeBackground")
+        output = next((n for n in tree.nodes if n.type == 'OUTPUT_WORLD'), None)
         if output is None:
-            output = world.node_tree.nodes.new("ShaderNodeOutputWorld")
-        world.node_tree.links.new(background.outputs[0], output.inputs[0])
+            output = tree.nodes.new("ShaderNodeOutputWorld")
+        tree.links.new(background.outputs[0], output.inputs[0])
     return background
 
 
@@ -239,10 +262,26 @@ def apply_view(scene):
             pass
 
 
-def apply_world(scene, background_hex):
-    bg = _world_background(scene)
+def apply_world(scene, effect, background_hex):
+    """Write the background into the effect's own world and make it current."""
+    uid = effect.get("dfx_uid")
+    world = core.find_part(bpy.data.worlds, uid, core.ROLE_WORLD)
+    if world is None:
+        world = bpy.data.worlds.new(f"DFX {effect.name} - World")
+        core.tag(world, uid, core.ROLE_WORLD)
+    bg = _world_background(world)
     bg.inputs[0].default_value = materials.linear(background_hex)
     bg.inputs[1].default_value = 1.0
+    scene.world = world
+    return world
+
+
+def activate_world(scene, effect):
+    """Make the active effect's world current without changing its colours."""
+    world = core.parts(effect)["world"]
+    if world is not None:
+        scene.world = world
+    return world
 
 
 def _set_value(node, name, value):
@@ -282,7 +321,7 @@ def apply_look(scene, effect, preset):
         color = glow_mat.node_tree.nodes.get("color")
         if color is not None:
             color.outputs[0].default_value = materials.linear(preset["glow"])
-    apply_world(scene, preset["background"])
+    apply_world(scene, effect, preset["background"])
     apply_view(scene)
     return True
 
@@ -326,9 +365,9 @@ def capture_look(effect):
         glow = gn.nodes.get("glow")
         if glow is not None:
             data["glow_strength"] = round(core.clamp(read_len(glow.outputs[0]), 0.0, 10.0), 4)
-    scene = bpy.context.scene
-    if scene and scene.world and scene.world.node_tree:
-        bg = next((n for n in scene.world.node_tree.nodes if n.type == 'BACKGROUND'), None)
+    world = p["world"]
+    if world is not None and world.node_tree:
+        bg = next((n for n in world.node_tree.nodes if n.type == 'BACKGROUND'), None)
         if bg is not None:
             data["background"] = materials.to_hex(bg.inputs[0].default_value)
     return sanitize_preset(data)

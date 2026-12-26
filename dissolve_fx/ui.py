@@ -23,8 +23,7 @@ def _prop_node(layout, tree, node_name, text, slider=False):
     layout.prop(node.outputs[0], "default_value", text=text, slider=slider)
 
 
-def _world_background(scene):
-    world = scene.world
+def _world_background(world):
     if world is None or not world.use_nodes or world.node_tree is None:
         return None
     return next((n for n in world.node_tree.nodes if n.type == 'BACKGROUND'), None)
@@ -62,6 +61,7 @@ def draw_main(layout, context):
     row = col.row(align=True)
     row.operator("dfx.camera", text="Camera", icon='CAMERA_DATA')
     row.operator("dfx.render_setup", text="Render Setup", icon='RENDER_STILL')
+    col.operator("dfx.refresh_bounds", text="Refresh Bounds & Camera", icon='FILE_REFRESH')
     col.operator("dfx.remove", icon='TRASH')
 
 
@@ -128,7 +128,10 @@ def draw_look(layout, context):
         glow_color = glow_mat.node_tree.nodes.get("color")
         if glow_color is not None:
             col.prop(glow_color.outputs[0], "default_value", text="Glow")
-    bg = _world_background(context.scene)
+    world = p["world"]
+    if world is not None and context.scene.world != world:
+        col.operator("dfx.use_world", text="Show This Effect's Background", icon='WORLD_DATA')
+    bg = _world_background(world)
     if bg is not None:
         col.prop(bg.inputs[0], "default_value", text="Background")
 

@@ -1,0 +1,52 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  blender:
+    name: Blender ${{ matrix.blender }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        blender: ["4.2.0", "4.5.0", "5.3.0"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blender ${{ matrix.blender }}
+        run: |
+          set -euo pipefail
+          version="${{ matrix.blender }}"
+          minor="$(echo "$version" | cut -d. -f1,2)"
+          url="https://download.blender.org/release/Blender${minor}/blender-${version}-linux-x64.tar.xz"
+          curl -fsSL "$url" -o "$RUNNER_TEMP/blender.tar.xz"
+          mkdir -p "$RUNNER_TEMP/blender"
+          tar -xJf "$RUNNER_TEMP/blender.tar.xz" -C "$RUNNER_TEMP/blender" --strip-components=1
+          echo "BLENDER=$RUNNER_TEMP/blender/blender" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/blender/blender" --version | head -n 1
+
+      - name: Install Blender runtime libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-6 libxext6 libxi6 libxxf86vm1 libxfixes3 libxrender1 \
+            libxkbcommon0 libsm6 libice6 libgl1 libegl1 libgomp1
+
+      - name: Build extension
+        run: python3 build.py
+
+      - name: Validate extension
+        run: |
+          set -euo pipefail
+          "$BLENDER" --command extension validate dist/dissolve_fx-*.zip
+
+      - name: Run headless test-suite
+        env:
+          BLENDER_USER_RESOURCES: ${{ runner.temp }}/dfx_user
+        run: |
+          set -euo pipefail
+          "$BLENDER" --background --factory-startup --python tests/test_addon.py

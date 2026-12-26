@@ -18,6 +18,7 @@ ROLE_MAT_STREAK = "mat_streak"
 ROLE_MAT_GLOW = "mat_glow"
 ROLE_NODES = "node_group"
 ROLE_COLLECTION = "collection"
+ROLE_WORLD = "world"
 ROLE_MESH_EFFECT = "mesh_effect"
 ROLE_MESH_GLOW = "mesh_glow"
 
@@ -64,6 +65,7 @@ def parts(effect):
         "nodes": find_part(bpy.data.node_groups, uid, ROLE_NODES),
         "collection": find_part(bpy.data.collections, uid, ROLE_COLLECTION),
         "camera": find_part(bpy.data.objects, uid, ROLE_CAMERA),
+        "world": find_part(bpy.data.worlds, uid, ROLE_WORLD),
     }
 
 
@@ -79,10 +81,18 @@ def get_modifier(effect):
     """The Geometry Nodes modifier that drives the effect (rename tolerant)."""
     if not effect:
         return None
+    uid = effect.get("dfx_uid")
+    fallback = None
     for mod in effect.modifiers:
-        if mod.type == 'NODES' and mod.node_group is not None:
+        if mod.type != 'NODES' or mod.node_group is None:
+            continue
+        group = mod.node_group
+        if (uid and group.get("dfx_uid") == uid
+                and group.get("dfx_role") == ROLE_NODES):
             return mod
-    return None
+        if fallback is None:
+            fallback = mod
+    return fallback
 
 
 def effects_in_scene(scene):
@@ -146,10 +156,20 @@ def get_input(mod, item):
     return getattr(owner, prop)
 
 
+def _tag_modifier_owner(mod):
+    # Writing to the modifier's ID property (the Blender 4.x input layout) does
+    # not by itself flag the object's geometry as changed, so evaluated geometry
+    # would keep stale input values until some unrelated update. Tag it explicitly.
+    owner = getattr(mod, "id_data", None)
+    if owner is not None and hasattr(owner, "update_tag"):
+        owner.update_tag()
+
+
 def set_input(mod, item, value):
     owner, prop = input_ref(mod, item)
     if owner is mod:
         mod[item.identifier] = value
+        _tag_modifier_owner(mod)
     else:
         setattr(owner, prop, value)
 
@@ -158,6 +178,7 @@ def keyframe_input(mod, item, frame, value):
     owner, prop = input_ref(mod, item)
     if owner is mod:
         mod[item.identifier] = value
+        _tag_modifier_owner(mod)
         return mod.keyframe_insert(f'["{item.identifier}"]', frame=frame)
     setattr(owner, prop, value)
     return owner.keyframe_insert(prop, frame=frame)
@@ -218,6 +239,58 @@ def measure(context, objects):
 
 
 # ------------------------------------------------------------------------ cleanup
+_TRACKED_UIDS = set()
+_PRIMARY_EFFECTS = {}
+_CLEANUP_LOCK = False
+
+
+def track_effect(uid, effect=None):
+    """Remember a created effect so a manual delete can trigger cleanup."""
+    if uid:
+        _TRACKED_UIDS.add(uid)
+        if effect is not None:
+            _PRIMARY_EFFECTS[uid] = effect.as_pointer()
+
+
+def _effect_groups():
+    groups = {}
+    for obj in bpy.data.objects:
+        if obj.get("dfx_role") == ROLE_EFFECT and obj.get("dfx_uid"):
+            groups.setdefault(obj.get("dfx_uid"), []).append(obj)
+    return groups
+
+
+def _prune_duplicate_effects(groups):
+    """Keep one effect object per UID; a copied effect would share every part."""
+    kept_alive = set()
+    for uid, objects in groups.items():
+        primary = _PRIMARY_EFFECTS.get(uid)
+        keep = next((obj for obj in objects if obj.as_pointer() == primary), objects[0])
+        for obj in objects:
+            if obj is not keep:
+                try:
+                    bpy.data.objects.remove(obj, do_unlink=True)
+                except Exception:
+                    pass
+        _PRIMARY_EFFECTS[uid] = keep.as_pointer()
+        kept_alive.add(uid)
+    for uid in list(_PRIMARY_EFFECTS):
+        if uid not in kept_alive:
+            del _PRIMARY_EFFECTS[uid]
+
+
+def _restore_source(src):
+    try:
+        src.hide_render = bool(src.get("dfx_prev_hide_render", False))
+    except Exception:
+        pass
+    try:
+        src.hide_set(bool(src.get("dfx_prev_hide_viewport", False)))
+    except Exception:
+        pass
+    untag(src, "dfx_uid", "dfx_role", "dfx_prev_hide_render", "dfx_prev_hide_viewport")
+
+
 def _remove_camera(effect):
     p = parts(effect)
     cam = p["camera"]
@@ -235,7 +308,7 @@ def purge_uid(uid, keep=()):
     for obj in list(bpy.data.objects):
         if obj.get("dfx_uid") == uid and obj.get("dfx_role") not in keep:
             bpy.data.objects.remove(obj, do_unlink=True)
-    for attr in ("meshes", "node_groups", "materials", "collections", "cameras"):
+    for attr in ("meshes", "node_groups", "materials", "collections", "cameras", "worlds"):
         store = getattr(bpy.data, attr)
         for idblock in list(store):
             if idblock.get("dfx_uid") == uid and idblock.get("dfx_role") not in keep:
@@ -245,27 +318,169 @@ def purge_uid(uid, keep=()):
                     pass
 
 
+def _restore_scene_world(scene):
+    """If the scene lost its effect world, fall back to another effect's world."""
+    if scene.world is not None:
+        return
+    effect = find_effect(scene.get("dfx_active"))
+    if effect is None:
+        scene_effects = effects_in_scene(scene)
+        effect = scene_effects[0] if scene_effects else None
+    world = find_part(bpy.data.worlds, effect.get("dfx_uid"), ROLE_WORLD) if effect else None
+    if world is not None:
+        scene.world = world
+
+
 def remove_effect(scene, effect, remove_camera=False):
     """Delete an effect and put the original model back the way it was."""
-    uid = effect.get("dfx_uid")
-    if remove_camera:
-        _remove_camera(effect)
-    for src in sources(effect):
+    global _CLEANUP_LOCK
+    previous_lock = _CLEANUP_LOCK
+    _CLEANUP_LOCK = True
+    try:
+        uid = effect.get("dfx_uid")
+        world = parts(effect)["world"]
+        if world is not None and scene.world == world:
+            scene.world = None
+        if remove_camera:
+            _remove_camera(effect)
+        for src in sources(effect):
+            _restore_source(src)
+        keep = () if remove_camera else (ROLE_CAMERA,)
+        purge_uid(uid, keep=keep)
+        if scene.get("dfx_active") == uid:
+            del scene["dfx_active"]
+        _restore_scene_world(scene)
+        _TRACKED_UIDS.discard(uid)
+        _PRIMARY_EFFECTS.pop(uid, None)
+    finally:
+        _CLEANUP_LOCK = previous_lock
+
+
+def _all_tagged_uids():
+    uids = set()
+    for obj in bpy.data.objects:
+        uid = obj.get("dfx_uid")
+        if uid:
+            uids.add(uid)
+    for attr in ("meshes", "node_groups", "materials", "collections", "cameras", "worlds"):
+        for idblock in getattr(bpy.data, attr):
+            uid = idblock.get("dfx_uid")
+            if uid:
+                uids.add(uid)
+    return uids
+
+
+def cleanup_orphans():
+    """Repair effects whose object was deleted by hand.
+
+    Restores orphaned source objects and removes generated datablocks whose
+    effect object no longer exists. Returns the cleaned-up effect UIDs.
+    """
+    global _CLEANUP_LOCK
+    if _CLEANUP_LOCK:
+        return []
+    _CLEANUP_LOCK = True
+    try:
+        groups = _effect_groups()
+        _prune_duplicate_effects(groups)
+        all_uids = _all_tagged_uids()
+        live = set(_effect_groups())
+        orphans = all_uids - live
+        if not orphans:
+            _TRACKED_UIDS.intersection_update(live)
+            return []
+
+        # Detach worlds before removing them so every scene is updated cleanly.
+        for scene in bpy.data.scenes:
+            world = scene.world
+            if world is not None and world.get("dfx_uid") in orphans:
+                scene.world = None
+
+        # Restore originals before purging the generated collection.
+        for obj in list(bpy.data.objects):
+            if obj.get("dfx_role") == ROLE_SOURCE and obj.get("dfx_uid") in orphans:
+                _restore_source(obj)
+
+        for uid in orphans:
+            purge_uid(uid)
+            _TRACKED_UIDS.discard(uid)
+        _TRACKED_UIDS.update(live)
+
+        for scene in bpy.data.scenes:
+            active_uid = scene.get("dfx_active")
+            if active_uid and find_effect(active_uid) is None:
+                del scene["dfx_active"]
+            _restore_scene_world(scene)
+        return sorted(orphans)
+    finally:
+        _CLEANUP_LOCK = False
+
+
+@bpy.app.handlers.persistent
+def _on_depsgraph_update(scene, depsgraph=None):
+    if _CLEANUP_LOCK or not _TRACKED_UIDS:
+        return
+    for objects in _effect_groups().values():
+        if len(objects) > 1:
+            cleanup_orphans()
+            return
+    for uid in tuple(_TRACKED_UIDS):
+        if find_effect(uid) is None:
+            cleanup_orphans()
+            return
+
+
+@bpy.app.handlers.persistent
+def _on_load_post(*args):
+    cleanup_orphans()
+
+
+def _handlers():
+    return ((bpy.app.handlers.depsgraph_update_post, _on_depsgraph_update),
+            (bpy.app.handlers.load_post, _on_load_post))
+
+
+def register_handlers():
+    # When Blender enables the extension during startup, bpy.data can still be
+    # a restricted placeholder; in that case cleanup runs from load_post instead.
+    try:
+        cleanup_orphans()
+    except Exception:
+        pass
+    for handler_list, handler in _handlers():
+        if handler not in handler_list:
+            handler_list.append(handler)
+
+
+def unregister_handlers():
+    for handler_list, handler in _handlers():
         try:
-            src.hide_render = bool(src.get("dfx_prev_hide_render", False))
-            src.hide_set(bool(src.get("dfx_prev_hide_viewport", False)))
-        except Exception:
+            handler_list.remove(handler)
+        except ValueError:
             pass
-        untag(src, "dfx_uid", "dfx_role", "dfx_prev_hide_render", "dfx_prev_hide_viewport")
-    keep = () if remove_camera else (ROLE_CAMERA,)
-    purge_uid(uid, keep=keep)
-    if scene.get("dfx_active") == uid:
-        del scene["dfx_active"]
+    _TRACKED_UIDS.clear()
+    _PRIMARY_EFFECTS.clear()
 
 
 # ------------------------------------------------------------------- render helper
 def eevee_engine():
     """Return the EEVEE engine identifier for this Blender version."""
+    # Trying the assignment is the most reliable check: the engine enum can be
+    # dynamic, so its static RNA enum items are not guaranteed to list EEVEE.
+    scene = getattr(bpy.context, "scene", None)
+    if scene is not None and hasattr(scene, "render"):
+        previous = scene.render.engine
+        for candidate in ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE"):
+            try:
+                scene.render.engine = candidate
+            except Exception:
+                continue
+            if previous != candidate:
+                try:
+                    scene.render.engine = previous
+                except Exception:
+                    pass
+            return candidate
     try:
         items = {item.identifier for item in
                  bpy.types.RenderSettings.bl_rna.properties['engine'].enum_items}

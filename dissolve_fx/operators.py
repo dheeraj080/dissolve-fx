@@ -20,6 +20,7 @@ def _build_effect(context, sources, info, preset_id):
     effect = bpy.data.objects.new("Dissolve FX", bpy.data.meshes.new("Dissolve FX"))
     core.tag(effect, uid, core.ROLE_EFFECT)
     core.tag(effect.data, uid, core.ROLE_MESH_EFFECT)
+    core.track_effect(uid, effect)
     scene.collection.objects.link(effect)
     effect["dfx_bounds"] = [*info["low"], *info["high"]]
     effect["dfx_show_source"] = 0
@@ -275,6 +276,7 @@ def create_or_update_camera(context, effect):
     bounds = effect.get("dfx_bounds")
     if not bounds or len(bounds) < 6:
         return None
+    presets.activate_world(scene, effect)
     low, high = Vector(bounds[:3]), Vector(bounds[3:])
     extent = high - low
     height = max(extent.z, max(extent) * 0.3)
@@ -317,6 +319,85 @@ def create_or_update_camera(context, effect):
     scene.render.resolution_y = 1600
     scene.render.resolution_percentage = 100
     return camera
+
+
+def refresh_effect_bounds(context, effect):
+    """Re-measure the live sources and rebuild generated data in place."""
+    sources = core.sources(effect)
+    if not sources:
+        return "The effect has no source objects to measure"
+    context.view_layer.update()
+    info = core.measure(context, sources)
+    if info is None:
+        return "The source objects have no measurable faces"
+    p = core.parts(effect)
+    mod = core.get_modifier(effect)
+    ng = mod.node_group if mod else None
+    uid = effect.get("dfx_uid")
+    if (ng is None or ng.get("dfx_uid") != uid
+            or ng.get("dfx_role") != core.ROLE_NODES):
+        return "The Dissolve FX Geometry Nodes modifier is missing"
+    if p["collection"] is None or p["model"] is None or p["streak"] is None:
+        return "The effect source collection or materials are missing"
+
+    # Keep the painted look, then rebuild geometry/materials with new constants.
+    look = presets.capture_look(effect)
+    geometry.build_tree(ng.name, p["collection"], info, p["model"], p["streak"],
+                        uid, ng=ng)
+    materials.rebuild_model_material(p["model"], info["zmin"], info["height"])
+    materials.rebuild_streak_material(p["streak"], info["zmin"], info["height"])
+    materials.link_look_drivers(p["streak"], p["model"])
+
+    center = (info["low"] + info["high"]) / 2
+    extent = info["high"] - info["low"]
+    if p["glow"] is not None:
+        materials.update_glow_object(p["glow"], center, extent.x * 1.3, extent.y * 1.3,
+                                     info["zmin"] - info["height"] * 0.03)
+    effect["dfx_bounds"] = [*info["low"], *info["high"]]
+    presets.apply_look(context.scene, effect, look)
+    create_or_update_camera(context, effect)
+    core.set_active(context.scene, effect)
+    return None
+
+
+class DFX_OT_refresh_bounds(bpy.types.Operator):
+    bl_idname = "dfx.refresh_bounds"
+    bl_label = "Refresh Bounds & Camera"
+    bl_description = ("Re-measure the source mesh after editing, moving or scaling it, keeping "
+                      "controls, keyframes and painted look; updates grids, glow, gradients and the "
+                      "poster camera (custom shader node edits are reset)")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        # Commit any mesh edits before measuring the live sources.
+        if context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        effect = core.active_effect(context)
+        if effect is None:
+            return {'CANCELLED'}
+        error = refresh_effect_bounds(context, effect)
+        if error:
+            self.report({'WARNING'}, error)
+            return {'CANCELLED'}
+        self.report({'INFO'}, "Bounds, glow, materials and camera refreshed")
+        return {'FINISHED'}
+
+
+class DFX_OT_use_world(bpy.types.Operator):
+    bl_idname = "dfx.use_world"
+    bl_label = "Show Effect Background"
+    bl_description = "Make the active effect's own background world current in this scene"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        effect = core.active_effect(context)
+        if effect is None:
+            return {'CANCELLED'}
+        if presets.activate_world(context.scene, effect) is None:
+            self.report({'WARNING'}, "This effect has no background world; re-apply a preset")
+            return {'CANCELLED'}
+        core.set_active(context.scene, effect)
+        return {'FINISHED'}
 
 
 class DFX_OT_camera(bpy.types.Operator):
@@ -394,6 +475,8 @@ CLASSES = (
     DFX_OT_reset_shape,
     DFX_OT_keyframe_reveal,
     DFX_OT_toggle_source,
+    DFX_OT_refresh_bounds,
+    DFX_OT_use_world,
     DFX_OT_camera,
     DFX_OT_render_setup,
     DFX_OT_remove,
