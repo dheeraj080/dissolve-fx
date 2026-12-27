@@ -12,6 +12,15 @@ GEO_CONTROLS = registry.legacy_geo_controls()
 GEO_BY_KEY = {spec[0]: spec for spec in GEO_CONTROLS}
 
 
+def source_has_material(obj):
+    """True when any material slot of a source object holds a material."""
+    for slot in getattr(obj, "material_slots", ()):
+        if slot.material is not None:
+            return True
+    data = getattr(obj, "data", None)
+    return any(mat is not None for mat in getattr(data, "materials", ()))
+
+
 def build_tree(name, info, solid_mat, streak_mat, uid, ng=None):
     """Create the DFX geometry tree, or rebuild an existing group's nodes in place.
 
@@ -80,12 +89,17 @@ def build_tree(name, info, solid_mat, streak_mat, uid, ng=None):
     # Build the source geometry from one Object Info branch per source object,
     # tagging each branch with that object's own zmin and inverse height so the
     # values survive Join Geometry / Realize Instances as point attributes.
+    # Faces keep their source object's own materials; only objects that have no
+    # material at all fall back to the generated Model Colours material.
     branches = t.node("GeometryNodeJoinGeometry")
     for item in info.get("objects", []):
-        info_node = t.node("GeometryNodeObjectInfo", {"Object": item["object"]},
+        source = item["object"]
+        info_node = t.node("GeometryNodeObjectInfo", {"Object": source},
                            transform_space='RELATIVE')
         # Output order differs between Blender versions, so look up by name.
         geo = info_node.outputs["Geometry"]
+        if not source_has_material(source):
+            geo = t.out("GeometryNodeSetMaterial", {"Geometry": geo, "Material": solid_mat})
         geo = store(geo, "dfx_obj_zmin", float(item["zmin"]))
         geo = store(geo, "dfx_obj_inv_height", 1.0 / float(item["height"]))
         ng.links.new(geo, branches.inputs[0])
@@ -204,7 +218,6 @@ def build_tree(name, info, solid_mat, streak_mat, uid, ng=None):
     gone = t.out("FunctionNodeCompare", {0: random(0.0, 1.0, 71.0), 1: chance},
                  data_type='FLOAT', operation='LESS_THAN')
     solid = t.out("GeometryNodeDeleteGeometry", {"Geometry": mesh, "Selection": gone}, domain='FACE')
-    solid = t.out("GeometryNodeSetMaterial", {"Geometry": solid, "Material": solid_mat})
 
     particles = t.node("GeometryNodeJoinGeometry")
     for geo in streaks + [dust, sparks]:

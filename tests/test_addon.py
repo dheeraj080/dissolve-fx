@@ -1703,6 +1703,122 @@ def test_recipe_ui():
         shutil.rmtree(folder, ignore_errors=True)
 
 
+def _material_face_counts(obj):
+    """Resolved material name -> polygon count on the evaluated geometry."""
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    depsgraph.update()
+    evaluated = obj.evaluated_get(depsgraph)
+    mesh = evaluated.to_mesh()
+    try:
+        counts = {}
+        for poly in mesh.polygons:
+            index = poly.material_index
+            mat = mesh.materials[index] if index < len(mesh.materials) else None
+            name = mat.name if mat is not None else None
+            counts[name] = counts.get(name, 0) + 1
+        return counts
+    finally:
+        evaluated.to_mesh_clear()
+
+
+def _painted_box(name, loc, size, material_name):
+    obj = add_box(name, loc, size)
+    mat = bpy.data.materials.new(material_name)
+    mat.use_nodes = True
+    mat.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (0.7, 0.2, 0.1, 1.0)
+    obj.data.materials.append(mat)
+    return obj, mat
+
+
+@test("materials: solid model keeps its original material instead of being replaced")
+def test_preserve_original_material():
+    fresh_scene()
+    model, mat = _painted_box("Painted Model", (0, 0, 1), (2, 2, 2), "Painted Surface")
+    bsdf = mat.node_tree.nodes["Principled BSDF"]
+    select_only(model)
+    assert bpy.ops.dfx.create() == {'FINISHED'}
+    effect = core.active_effect(bpy.context)
+    parts = core.parts(effect)
+    assert parts["model"] is not None and parts["streak"] is not None
+    # The original material is exposed on the effect and still on the source untouched.
+    assert list(effect.data.materials) == [mat]
+    assert list(model.data.materials) == [mat]
+    assert mat.node_tree.nodes["Principled BSDF"].as_pointer() == bsdf.as_pointer()
+    assert abs(bsdf.inputs["Base Color"].default_value[0] - 0.7) < 1e-4
+    # Solid faces use the original material; particles stay separate instances using the streak material.
+    counts = _material_face_counts(effect)
+    assert counts == {"Painted Surface": len(model.data.polygons)}, counts
+    assert parts["model"].name not in counts, counts
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    instance_count, instance_materials = 0, set()
+    for inst in depsgraph.object_instances:
+        if not inst.is_instance or inst.parent is None or inst.parent.original != effect:
+            continue
+        instance_count += 1
+        for inst_mat in inst.object.data.materials:
+            if inst_mat is not None:
+                instance_materials.add(inst_mat.name)
+    assert instance_count > 0, instance_count
+    assert instance_materials == {parts["streak"].name}, instance_materials
+
+    # With only the solid visible the polygon and material counts match the source exactly.
+    for key in ("shape.streak_count", "shape.dust_count", "shape.spark_count"):
+        api.set_control(effect, key, 0)
+    counts = _material_face_counts(effect)
+    assert counts == {"Painted Surface": len(model.data.polygons)}, counts
+
+    # Presets and Refresh Bounds keep the original material, including while eroding.
+    assert bpy.ops.dfx.apply_preset() == {'FINISHED'}
+    api.refresh_bounds(effect)
+    assert list(effect.data.materials) == [mat]
+    for key in ("shape.streak_count", "shape.dust_count", "shape.spark_count"):
+        api.set_control(effect, key, 0)
+    api.set_control(effect, "shape.erode_top", 1.0)
+    counts = _material_face_counts(effect)
+    assert set(counts) == {"Painted Surface"}, counts
+    assert 0 < counts["Painted Surface"] <= len(model.data.polygons), counts
+
+
+@test("materials: multiple sources keep their own materials; material-less ones use the ramp")
+def test_preserve_original_materials_multiple_sources():
+    fresh_scene()
+    painted, mat_a = _painted_box("Painted", (-1.5, 0, 1), (1, 1, 2), "Paint A")
+    plain = add_box("Plain", (1.5, 0, 1), (1, 1, 2))
+    zero = {"shape": {"streak_count": 0, "dust_count": 0, "spark_count": 0}}
+    effect = api.create_effect(sources=[painted, plain], recipe=zero)
+    parts = core.parts(effect)
+    assert list(effect.data.materials) == [mat_a]
+    counts = _material_face_counts(effect)
+    assert counts.get("Paint A") == len(painted.data.polygons), counts
+    assert counts.get(parts["model"].name) == len(plain.data.polygons), counts
+
+    # Assigning a material to a material-less source takes effect on Refresh Bounds,
+    # which also exposes both original materials on the effect mesh.
+    mat_b = bpy.data.materials.new("Paint B")
+    mat_b.use_nodes = True
+    plain.data.materials.append(mat_b)
+    api.refresh_bounds(effect)
+    assert list(effect.data.materials) == [mat_a, mat_b]
+    counts = _material_face_counts(effect)
+    assert counts.get("Paint B") == len(plain.data.polygons), counts
+    assert parts["model"].name not in counts, counts
+
+    # Removing all materials from a source falls back to the generated Model Colours material.
+    painted.data.materials.clear()
+    api.refresh_bounds(effect)
+    assert list(effect.data.materials) == [mat_b]
+    counts = _material_face_counts(effect)
+    assert counts.get(parts["model"].name) == len(painted.data.polygons), counts
+    assert counts.get("Paint B") == len(plain.data.polygons), counts
+
+    # Changing the model ramp does not replace or alter the remaining original material.
+    api.apply_recipe(effect, {"look": {"model_ramp": [[0.0, "#ff0000"], [1.0, "#00ff00"]]}})
+    assert list(plain.data.materials) == [mat_b]
+    counts = _material_face_counts(effect)
+    assert counts.get("Paint B") == len(plain.data.polygons), counts
+    assert "Paint A" not in counts, counts
+
+
 # ------------------------------------------------------------------ runner
 def main():
     print("=" * 70)

@@ -92,6 +92,30 @@ class Tree:
 
 
 # ---------------------------------------------------------------- materials
+def source_materials(sources):
+    """Original materials of the source objects, unique and in source order."""
+    out = []
+    for obj in sources:
+        slots = getattr(obj, "material_slots", None)
+        mats = ([slot.material for slot in slots] if slots is not None
+                else list(getattr(getattr(obj, "data", None), "materials", ())))
+        for mat in mats:
+            if mat is not None and mat not in out:
+                out.append(mat)
+    return out
+
+
+def sync_source_materials(mesh, sources):
+    """Expose the sources' own materials on the effect mesh without replacing them."""
+    mats = source_materials(sources)
+    if list(mesh.materials) == mats:
+        return mats
+    mesh.materials.clear()
+    for mat in mats:
+        mesh.materials.append(mat)
+    return mats
+
+
 def _reset_material(mat):
     mat.use_nodes = True
     mat.node_tree.nodes.clear()

@@ -153,7 +153,7 @@ def draw_look(layout, context):
         box.template_color_ramp(ramp, "color_ramp", expand=False)
 
     box = layout.box()
-    box.label(text="Model Colours")
+    box.label(text="Model Colours (sources without a material)")
     ramp = mt.nodes.get("ramp")
     if ramp is not None:
         box.template_color_ramp(ramp, "color_ramp", expand=False)

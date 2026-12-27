@@ -253,6 +253,7 @@ def _build_effect(context, sources, info, name):
     uid = core.new_uid()
 
     mesh = bpy.data.meshes.new(name)
+    materials.sync_source_materials(mesh, sources)
     effect = bpy.data.objects.new(name, mesh)
     core.tag(effect, uid, core.ROLE_EFFECT)
     core.tag(mesh, uid, core.ROLE_MESH_EFFECT)

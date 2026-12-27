@@ -24,13 +24,19 @@
 - **Presets as recipes:** built-in looks ship as `dissolve_fx/presets/{REFERENCE,CYBER,EMERALD,MONO}.json`;
   new user presets are written as schema-1 look recipes; existing flat user preset files load via
   migration. Legacy `presets.*` helpers keep their signatures and behavior.
+- **Original materials preserved:** solid faces keep each source object's own material(s) through
+  `Object Info` / `Realize Instances` instead of being overwritten by the generated model
+  material; the effect object's material slots show the source materials for editing. Only
+  material-less sources use the generated Model Colours fallback, so existing material-less models
+  keep the 4.2.0 gradient look. Streaks, dust, sparks and glow are added on top, and Refresh Bounds
+  re-syncs material slots and fallback branches after source material changes.
 - **UI and operators:** **Apply Recipe File…**, **Export Recipe…** and **Reload Recipe** buttons in
   the main panel, backed by `dfx.recipe_apply_file`, `dfx.recipe_export` and `dfx.recipe_reload`.
 - **Lazy add-on package:** `registry.py` and `recipe.py` import without Blender.
 - **Build and CI:** `build.py` regenerates `recipe.schema.json`, strict-validates every packaged
   preset and builds `dist/dissolve_fx-4.3.0.zip`; CI runs the pure-Python suite before building.
-- **Tests and docs:** new pure-Python `tests/test_recipe.py` (12 tests) and 10 new Blender tests
-  (37 total); README section “Recipes, scripting & version control” and headless examples in
+- **Tests and docs:** new pure-Python `tests/test_recipe.py` (12 tests) and 12 new Blender tests
+  (39 total); README section “Recipes, scripting & version control” and headless examples in
   `examples/`.
 
 ## 4.2.0 — Per-object particle split

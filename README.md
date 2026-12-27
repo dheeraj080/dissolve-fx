@@ -118,6 +118,16 @@ All look values live in regular shader node trees (`DFX <effect> - Model`, `… 
 Advanced users can open the Shader Editor on any of the generated materials and edit the node
 trees directly — the panel reads the same sockets, so changes show up in both places.
 
+**Original materials are kept.** The solid model does not replace the materials of your source
+objects: every source object's faces keep that object's own material(s), and the effect object's
+material slots expose those same materials so you can keep editing them in the Shader Editor.
+Only sources that have no material at all use the generated model material (the **Model Colours**
+ramp; **Brightness** and **Bottom Mist Height** also apply to the streaks). Streaks, dust, sparks
+and the floor glow are added as extra generated materials on top, and **Erode Model Top** removes
+faces without changing the material of the remaining faces. If you add or remove a material on a
+source later, click **Refresh Bounds & Camera** (or call `api.refresh_bounds(fx)`) so the effect
+switches between the original material and the generated fallback.
+
 > **How the look stays in sync:** the model and streak materials share one *Brightness* and one
 > *Bottom Mist Height*. The streak material’s copies are driven from the model material by
 > Blender drivers, so you only ever edit a single slider and both update together.
@@ -126,7 +136,7 @@ trees directly — the panel reads the same sockets, so changes show up in both 
 
 - **Built-in looks:** `Blue / Orange` (reference), `Cyber Night`, `Emerald / Gold`, `Monochrome`.
 - **Apply Preset** applies the selected look (colours, shading, background, glow) to the active
-  effect without touching your shape settings.
+  effect without touching your shape settings or the source objects' own materials.
 - **Save current look:** click **+** next to the preset dropdown, name it, and it is stored as a
   JSON file and selected for you.
 - **Delete** a user preset with the **−** button (built-ins cannot be deleted).
@@ -310,17 +320,19 @@ Metadata keys: `schema` (integer, `1`), `name` (string), `description` (string).
 | Key | Default | Range / values | What it does |
 |---|---|---|---|
 | `look.streak_ramp` | 7 reference stops | list of `[position 0–1, "#rrggbb"]`, at least 2 | Colour ramp mapped from 0 = base of the model to 1 = above the model / dust. |
-| `look.model_ramp` | 5 reference stops | list of `[position 0–1, "#rrggbb"]`, at least 2 | Colour ramp mapped from 0 = base of the solid model to 1 = top. |
+| `look.model_ramp` | 5 reference stops | list of `[position 0–1, "#rrggbb"]`, at least 2 | Colour ramp mapped from 0 = base of the solid model to 1 = top; used for sources that have no material of their own. |
 | `look.streak_opacity` | `0.75` | 0–1 | Opacity at the base of each streak; the tip always fades out. |
-| `look.brightness` | `1.0` | 0–10 | Brightness of the solid model and streaks. |
-| `look.mist_height` | `0.42` | 0.005–1 | Height below which the base fades into the floor glow. |
+| `look.brightness` | `1.0` | 0–10 | Brightness of the streaks and of sources without their own material. |
+| `look.mist_height` | `0.42` | 0.005–1 | Height below which the base fades into the floor glow (streaks and sources without their own material). |
 | `look.floor_glow` | `1.0` | 0–10 | Strength of the soft glow around the base of the model. |
 | `look.dust_color` | `"#1d2f8f"` | `#rrggbb` | Colour of the point-cloud dust dots. |
 | `look.glow_color` | `"#ff7a50"` | `#rrggbb` | Colour of the floor glow plane. |
 | `look.background_color` | `"#e4e4ec"` | `#rrggbb` | World background colour for this effect. |
 
 The reference ramps are listed in `dissolve_fx/registry.py` and in
-`dissolve_fx/presets/REFERENCE.json`.
+`dissolve_fx/presets/REFERENCE.json`. Solid faces whose source objects have their own materials
+keep them; the generated Model material (including `model_ramp`) is used for sources without any
+material.
 
 ### 5.3 Python API (`dissolve_fx.api`)
 
@@ -424,7 +436,7 @@ examples/                     ← headless recipes/rendering examples
   batch_render.py             ← render every effect in the open .blend to PNG stills
 .github/workflows/tests.yml   ← CI: pure tests, build, validate and Blender tests on 4.2, 4.5 and 5.3
 build.py                      ← validates presets, regenerates the JSON Schema, builds dist/dissolve_fx-4.3.0.zip
-tests/test_addon.py           ← headless Blender test-suite (37 tests)
+tests/test_addon.py           ← headless Blender test-suite (39 tests)
 tests/test_recipe.py          ← pure-Python recipe/registry/CLI test-suite (12 tests, no Blender)
 dist/                         ← built, validated install archive
 legacy/blender_v3.py          ← previous single-file add-on (3.1), kept for reference
@@ -483,9 +495,14 @@ presets.
   order differs between Blender versions.
 - Geometry Nodes sockets keep their 4.2.0 names and order; `core.ensure_interface` only appends
   missing inputs, so existing modifier values and keyframes stay attached.
+- **Original materials are preserved:** every source object's material assignments survive
+  `Object Info` / `Realize Instances` on the solid model, and the effect mesh exposes the source
+  materials in its material slots. Only sources without any material receive the generated Model
+  Colours material, so existing material-less models keep the 4.2.0 look. Refresh Bounds re-syncs
+  the material slots and fallback branches after you add/remove a source material.
 - `schema: 1` recipes are supported across the 4.x line: new keys are optional with defaults, and
   pre-recipe flat presets keep loading through the v0 → v1 migration.
-- Verified with the 37-test headless Blender suite and the 12-test pure-Python recipe suite on
+- Verified with the 39-test headless Blender suite and the 12-test pure-Python recipe suite on
   **Blender 5.3.0** (Windows); `.github/workflows/tests.yml` runs the recipe suite, build,
   extension validation and Blender suite on Blender 4.2.0, 4.5.0 and 5.3.0 on Linux for every
   push and pull request.
