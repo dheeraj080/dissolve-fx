@@ -1,5 +1,20 @@
 # Changelog
 
+## 4.2.0 — Per-object particle split
+
+- **Up / Down Split is evaluated per source object:** every selected mesh is split at its own
+  normalized height instead of the combined bounding box, so small or low objects get dust and
+  upward streaks on their top and sparks and downward streaks on their bottom. Very flat or thin
+  objects can still fall entirely below their split and get sparks and downward streaks only.
+  **Erode Model Top**, camera, glow, colour ramps, dust rise and streak lengths keep using the
+  combined bounds.
+- **Source geometry:** the effect's node tree now joins one `Object Info` branch per source
+  object, tagged with that object's own `zmin` and inverse height (`dfx_obj_zmin`,
+  `dfx_obj_inv_height`), so per-object values survive Join Geometry and Realize Instances.
+  `Refresh Bounds & Camera` recomputes each object's split constants.
+- **Tests:** 27 headless tests; adds a per-object split test with tall, low and high subdivided
+  boxes checking dust/spark placement and Refresh Bounds after moving/scaling one source.
+
 ## 4.1.0 — Correctness & robustness
 
 - **Dust and spark counts are now real counts:** points are distributed only over the upper/lower mesh region, so requested counts are no longer reduced by the area of the other region.

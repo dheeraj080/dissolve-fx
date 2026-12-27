@@ -24,7 +24,7 @@ GEO_CONTROLS = (
     ("down", "Length Down", 0.70, 0.0, 3.0, 'NONE',
      "Longest downward streak as a fraction of the model height."),
     ("split", "Up / Down Split", 0.45, 0.0, 1.0, 'FACTOR',
-     "Surface height (0-1) above which streak points grow upward."),
+     "Height (0-1) within each source object above which dust and upward streaks appear."),
     ("dust", "Dust Count", 36000.0, 0.0, 500000.0, 'NONE',
      "Number of point-cloud dots lifted above the model."),
     ("dust_size", "Dust Size", 1.25, 0.0, 10.0, 'NONE',
@@ -39,11 +39,13 @@ GEO_CONTROLS = (
 GEO_BY_KEY = {spec[0]: spec for spec in GEO_CONTROLS}
 
 
-def build_tree(name, collection, info, solid_mat, streak_mat, uid, ng=None):
+def build_tree(name, info, solid_mat, streak_mat, uid, ng=None):
     """Create the DFX geometry tree, or rebuild an existing group's nodes in place.
 
     Rebuilding in place keeps the node group identity, its interface sockets and
     therefore modifier input values/keyframes when bounds are refreshed.
+    ``info["objects"]`` supplies each source object with its own zmin/height so
+    the up/down split is evaluated per object.
     """
     if ng is None:
         ng = bpy.data.node_groups.new(name, "GeometryNodeTree")
@@ -69,28 +71,51 @@ def build_tree(name, collection, info, solid_mat, streak_mat, uid, ng=None):
     size, height, zmin, area = info["size"], info["height"], info["zmin"], info["area"]
 
     # ------------------------------------------------------------ helpers
-    source = t.out("GeometryNodeCollectionInfo", {"Collection": collection},
-                   transform_space='RELATIVE')
-    mesh = t.out("GeometryNodeRealizeInstances", {0: source})
-
     def position():
         return t.out("GeometryNodeInputPosition")
-
-    def local_height():
-        z = t.out("ShaderNodeSeparateXYZ", {0: position()}, output=2)
-        return t.math('DIVIDE', t.math('SUBTRACT', z, zmin), height)
-
-    local = local_height()  # one shared 0..1 height field, evaluated in each consumer's domain
-
-    def random(low, high, salt):
-        return t.out("FunctionNodeRandomValue",
-                     {"Min": low, "Max": high, "Seed": t.math('ADD', v["seed"], salt)},
-                     data_type='FLOAT')
 
     def store(geo, attr, value, domain='POINT'):
         return t.out("GeometryNodeStoreNamedAttribute",
                      {"Geometry": geo, "Name": attr, "Value": value},
                      data_type='FLOAT', domain=domain)
+
+    def named_float(name):
+        node = t.node("GeometryNodeInputNamedAttribute", {"Name": name}, data_type='FLOAT')
+        return node.outputs["Attribute"]
+
+    def local_height():
+        """Combined 0..1 height: erosion and the floor clamp keep using it."""
+        z = t.out("ShaderNodeSeparateXYZ", {0: position()}, output=2)
+        return t.math('DIVIDE', t.math('SUBTRACT', z, zmin), height)
+
+    def object_local_height():
+        """0..1 height inside the point's own source object (constant per object)."""
+        z = t.out("ShaderNodeSeparateXYZ", {0: position()}, output=2)
+        return t.math('MULTIPLY',
+                      t.math('SUBTRACT', z, named_float("dfx_obj_zmin")),
+                      named_float("dfx_obj_inv_height"))
+
+    local = local_height()  # one shared 0..1 height field, evaluated in each consumer's domain
+    local_split = object_local_height()
+
+    # Build the source geometry from one Object Info branch per source object,
+    # tagging each branch with that object's own zmin and inverse height so the
+    # values survive Join Geometry / Realize Instances as point attributes.
+    branches = t.node("GeometryNodeJoinGeometry")
+    for item in info.get("objects", []):
+        info_node = t.node("GeometryNodeObjectInfo", {"Object": item["object"]},
+                           transform_space='RELATIVE')
+        # Output order differs between Blender versions, so look up by name.
+        geo = info_node.outputs["Geometry"]
+        geo = store(geo, "dfx_obj_zmin", float(item["zmin"]))
+        geo = store(geo, "dfx_obj_inv_height", 1.0 / float(item["height"]))
+        ng.links.new(geo, branches.inputs[0])
+    mesh = t.out("GeometryNodeRealizeInstances", {0: branches.outputs[0]})
+
+    def random(low, high, salt):
+        return t.out("FunctionNodeRandomValue",
+                     {"Min": low, "Max": high, "Seed": t.math('ADD', v["seed"], salt)},
+                     data_type='FLOAT')
 
     def scaled_count(base):
         """Use the full count for renders; scale by Viewport Density in the viewport."""
@@ -129,8 +154,8 @@ def build_tree(name, collection, info, solid_mat, streak_mat, uid, ng=None):
         return t.out("GeometryNodeSeparateGeometry", {"Geometry": geo, "Selection": keep},
                      domain='POINT')
 
-    # Split faces once so dust/scatter regions have known areas for exact counts.
-    face_above = t.out("FunctionNodeCompare", {0: local, 1: v["split"]},
+    # Split faces once (per source object) so dust/scatter regions have known areas for exact counts.
+    face_above = t.out("FunctionNodeCompare", {0: local_split, 1: v["split"]},
                        data_type='FLOAT', operation='GREATER_THAN')
     regions = t.node("GeometryNodeSeparateGeometry",
                      {"Geometry": mesh, "Selection": face_above}, domain='FACE')
@@ -156,7 +181,7 @@ def build_tree(name, collection, info, solid_mat, streak_mat, uid, ng=None):
 
     # --- streaks
     points = cull(scatter(v["streaks"], 0.0, mesh, area), 3.0)
-    above = t.out("FunctionNodeCompare", {0: local, 1: v["split"]},
+    above = t.out("FunctionNodeCompare", {0: local_split, 1: v["split"]},
                   data_type='FLOAT', operation='GREATER_THAN')
     width = t.math('MULTIPLY', v["width"], size * 0.0032)
     streaks = []

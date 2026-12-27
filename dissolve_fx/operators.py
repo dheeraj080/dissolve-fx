@@ -39,7 +39,7 @@ def _build_effect(context, sources, info, preset_id):
                                                 info["zmin"], info["height"])
         materials.link_look_drivers(streak, solid)
 
-        ng = geometry.build_tree(f"DFX {effect.name} - Nodes", coll, info, solid, streak, uid)
+        ng = geometry.build_tree(f"DFX {effect.name} - Nodes", info, solid, streak, uid)
         mod = effect.modifiers.new("Dissolve FX", 'NODES')
         mod.node_group = ng
 
@@ -342,8 +342,7 @@ def refresh_effect_bounds(context, effect):
 
     # Keep the painted look, then rebuild geometry/materials with new constants.
     look = presets.capture_look(effect)
-    geometry.build_tree(ng.name, p["collection"], info, p["model"], p["streak"],
-                        uid, ng=ng)
+    geometry.build_tree(ng.name, info, p["model"], p["streak"], uid, ng=ng)
     materials.rebuild_model_material(p["model"], info["zmin"], info["height"])
     materials.rebuild_streak_material(p["streak"], info["zmin"], info["height"])
     materials.link_look_drivers(p["streak"], p["model"])

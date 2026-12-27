@@ -75,6 +75,18 @@ def add_cylinder(name, loc, radius, depth):
     return obj
 
 
+def add_subdivided_box(name, loc, size, cell=0.25):
+    """Box whose faces are small enough for a face-center height split to be tight."""
+    obj = add_box(name, loc, size)
+    cuts = max(1, int(math.ceil(max(size) / cell)) - 1)
+    select_only(obj)
+    bpy.ops.object.mode_set(mode='EDIT')
+    bpy.ops.mesh.select_all(action='SELECT')
+    bpy.ops.mesh.subdivide(number_cuts=cuts)
+    bpy.ops.object.mode_set(mode='OBJECT')
+    return obj
+
+
 def make_temple():
     objs = [add_box("base", (0, 0, 0.15), (4.4, 2.8, 0.3)),
             add_box("base2", (0, 0, 0.38), (4.0, 2.4, 0.16))]
@@ -343,6 +355,95 @@ def test_particle_counts():
     assert abs(sparks - 1500) <= 40, sparks
 
 
+@test("per-object split: each source object splits at its own height, also after refresh")
+def test_per_object_split():
+    fresh_scene()
+    tall = add_subdivided_box("tall", (-3, 0, 2.0), (1.0, 1.0, 4.0))
+    low = add_subdivided_box("low", (0, 0, 0.3), (2.0, 2.0, 0.6))
+    high = add_subdivided_box("high", (3, 0, 3.7), (2.0, 2.0, 0.6))
+    objs = [tall, low, high]
+    bpy.ops.object.select_all(action='DESELECT')
+    for obj in objs:
+        obj.select_set(True)
+    bpy.context.view_layer.objects.active = tall
+    assert bpy.ops.dfx.create() == {'FINISHED'}
+    effect = core.active_effect(bpy.context)
+    for key, value in (("viewport", 1.0), ("streaks", 0.0), ("rise", 0.0),
+                       ("amount", 1.0), ("split", 0.45)):
+        set_param(effect, key, value)
+    info = core.measure(bpy.context, objs)
+    per = {entry["object"]: entry for entry in info["objects"]}
+    assert len(per) == 3
+    regions = {tall: (-4.0, -2.0), low: (-1.5, 1.5), high: (2.5, 4.5)}
+    # Subdivided boxes have faces at most 0.25 tall, so a face assigned by its
+    # center can reach at most half a cell across the split threshold.
+    tol = 0.16
+
+    def scatter_positions(dust, sparks):
+        set_param(effect, "dust", dust)
+        set_param(effect, "sparks", sparks)
+        bpy.context.view_layer.update()
+        out = []
+        for inst in bpy.context.evaluated_depsgraph_get().object_instances:
+            if inst.is_instance and inst.parent is not None and inst.parent.original == effect:
+                out.append(inst.matrix_world.translation.copy())
+        return out
+
+    def by_object(points):
+        grouped = {obj: [] for obj in objs}
+        for p in points:
+            for obj, (lo, hi) in regions.items():
+                if lo < p.x < hi:
+                    grouped[obj].append(p.z)
+                    break
+        return grouped
+
+    # Combined split would be z = 1.8: the low box sits entirely below it and the
+    # high box entirely above it. Per-object split gives both boxes dust and sparks.
+    dust_points = scatter_positions(3000.0, 0.0)
+    grouped = by_object(dust_points)
+    assert abs(len(dust_points) - 3000) <= 45, len(dust_points)
+    for obj in objs:
+        entry = per[obj]
+        cut = entry["zmin"] + 0.45 * entry["height"]
+        zs = grouped[obj]
+        assert len(zs) > 100, (obj.name, len(zs))
+        assert min(zs) > cut - tol, (obj.name, min(zs), cut)
+        print(f"    dust {obj.name}: {len(zs)} points, min z {min(zs):.3f} vs split {cut:.3f}")
+
+    spark_points = scatter_positions(0.0, 1500.0)
+    grouped = by_object(spark_points)
+    assert abs(len(spark_points) - 1500) <= 45, len(spark_points)
+    for obj in objs:
+        entry = per[obj]
+        cut = entry["zmin"] + 0.45 * entry["height"]
+        zs = grouped[obj]
+        assert len(zs) > 50, (obj.name, len(zs))
+        assert max(zs) < cut + tol, (obj.name, max(zs), cut)
+        print(f"    sparks {obj.name}: {len(zs)} points, max z {max(zs):.3f} vs split {cut:.3f}")
+
+    # Moving/scaling one source and refreshing updates only its own split constants.
+    assert bpy.ops.dfx.toggle_source() == {'FINISHED'}
+    low.scale = (2.0, 2.0, 2.0)
+    low.location.z = 0.6
+    bpy.context.view_layer.update()
+    assert bpy.ops.dfx.toggle_source() == {'FINISHED'}
+    bpy.context.view_layer.update()
+    assert low.hide_get() is True
+    assert bpy.ops.dfx.refresh_bounds() == {'FINISHED'}
+    bpy.context.view_layer.update()
+    info = core.measure(bpy.context, objs)
+    per = {entry["object"]: entry for entry in info["objects"]}
+    low_height = per[low]["height"]
+    assert abs(low_height - 1.2) < 1e-4, low_height
+    new_cut = per[low]["zmin"] + 0.45 * low_height
+    grouped = by_object(scatter_positions(3000.0, 0.0))
+    zs = grouped[low]
+    assert len(zs) > 100, len(zs)
+    assert min(zs) > new_cut - tol, (min(zs), new_cut)
+    print(f"    refreshed low: {len(zs)} dust points, min z {min(zs):.3f} vs split {new_cut:.3f}")
+
+
 @test("instancing: particles stay lightweight instances with per-instance shader flags")
 def test_instanced_particles():
     effect = make_effect()
@@ -353,9 +454,21 @@ def test_instanced_particles():
     assert len(instancers) == 4, len(instancers)
     realizes = [n for n in ng.nodes if n.bl_idname == "GeometryNodeRealizeInstances"]
     assert len(realizes) == 1, len(realizes)
-    # The single Realize Instances node turns the source collection into a mesh so
-    # faces can be split/scattered on; the particles themselves are never realized.
-    assert realizes[0].inputs["Geometry"].links[0].from_node.bl_idname == "GeometryNodeCollectionInfo"
+    # The single Realize Instances node turns the per-source Object Info branches
+    # into a mesh so faces can be split/scattered on; the particles themselves are
+    # never realized. Each branch is tagged with that object's own zmin/height.
+    join = realizes[0].inputs["Geometry"].links[0].from_node
+    assert join.bl_idname == "GeometryNodeJoinGeometry", join.bl_idname
+    tagged = join.inputs["Geometry"].links[0].from_node
+    assert tagged.bl_idname == "GeometryNodeStoreNamedAttribute", tagged.bl_idname
+    assert tagged.inputs["Name"].default_value == "dfx_obj_inv_height"
+    tag_names = {n.inputs["Name"].default_value for n in ng.nodes
+                 if n.bl_idname == "GeometryNodeStoreNamedAttribute"
+                 and n.inputs["Name"].default_value.startswith("dfx_")}
+    assert tag_names == {"dfx_obj_zmin", "dfx_obj_inv_height"}, tag_names
+    obj_infos = [n for n in ng.nodes if n.bl_idname == "GeometryNodeObjectInfo"]
+    assert len(obj_infos) == len(core.sources(effect)), len(obj_infos)
+    assert all(n.outputs["Geometry"].links for n in obj_infos)
     for inst in instancers:
         shape = inst.inputs["Instance"].links[0].from_node
         assert shape.bl_idname == "GeometryNodeSetMaterial", shape.bl_idname

@@ -8,11 +8,11 @@ remain practical to render.
 
 | | |
 |---|---|
-| **Version** | 4.1.0 |
+| **Version** | 4.2.0 |
 | **Blender** | 4.2 or newer (tested on 4.2.0 LTS and 5.3; CI also covers 4.5) |
 | **Type** | Blender Extension (add-on) |
 | **License** | GPL-3.0-or-later |
-| **Install file** | `dist/dissolve_fx-4.1.0.zip` |
+| **Install file** | `dist/dissolve_fx-4.2.0.zip` |
 
 ![Dissolve FX preview](preview.png)
 
@@ -27,19 +27,19 @@ remain practical to render.
 
 1. Open Blender → **Edit → Preferences → Add-ons**.
 2. Click the **⌄** menu (top-right of the Add-ons list) → **Install from Disk…**
-3. Select `dist/dissolve_fx-4.1.0.zip`.
+3. Select `dist/dissolve_fx-4.2.0.zip`.
 4. Make sure **Dissolve FX** is enabled (tick the checkbox). You can also install it from the
    command line:
 
    ```bash
-   blender --command extension install-file -r user_default -e dist/dissolve_fx-4.1.0.zip
+   blender --command extension install-file -r user_default -e dist/dissolve_fx-4.2.0.zip
    ```
 
 5. In the 3D Viewport press **N** and open the **Dissolve FX** tab in the sidebar.
 
 > Building from source: run `python build.py` in the project root to regenerate
-> `dist/dissolve_fx-4.1.0.zip`, then validate it with
-> `blender --command extension validate dist/dissolve_fx-4.1.0.zip`.
+> `dist/dissolve_fx-4.2.0.zip`, then validate it with
+> `blender --command extension validate dist/dissolve_fx-4.2.0.zip`.
 
 ---
 
@@ -77,7 +77,7 @@ object). You can edit them in the add-on panel *or* directly in the Modifier tab
 | **Column Spacing** | 0–5 | Grid size that snaps streaks into aligned “pixel columns”. |
 | **Length Up** | 0–3 | Longest upward streak as a fraction of model height (the crown). |
 | **Length Down** | 0–3 | Longest downward streak as a fraction of model height. |
-| **Up / Down Split** | 0–1 | Surface height above which streak points grow up instead of down. |
+| **Up / Down Split** | 0–1 | Height within **each source object** above which dust and upward streaks appear (the rest gets sparks and downward streaks). |
 | **Dust Count** | 0–500 000 | Number of point-cloud dots lifted above the model. |
 | **Dust Size** | 0–10 | Radius of the dust dots. |
 | **Dust Height** | 0–5 | How high the dust cloud rises (fraction of model height). |
@@ -94,9 +94,16 @@ the animation to see the effect assemble itself. Combine it with **Erode Model T
 Grouped in their own sub-panel: **Dust Count**, **Dust Size**, **Dust Height**, **Spark Count**.
 Dust is scattered over the upper part of the model and sparks over the lower part, so each count
 is the number of points actually placed (not a count spread over the whole model and mostly
-discarded). Streaks, dust and sparks are kept as **Geometry Nodes instances** of a tiny box or
-icosphere; the effect’s material reads their per-instance flags in the shader instead of
-realizing every particle into mesh geometry, which keeps render memory low.
+discarded). The upper/lower split is evaluated **per source object**: every selected mesh uses its
+own height, so small or low objects still get dust on their top and sparks on their bottom instead
+of being classified by the combined bounding box. Very flat or thin objects (where object thickness
+is tiny compared with its largest dimension) can fall entirely below their split and receive sparks
+and downward streaks only. The camera, glow plane, colour ramps,
+dust rise and **Erode Model Top** still use the combined bounds. Use **Refresh Bounds & Camera**
+after moving or scaling a source so its split follows the new size. Streaks, dust and sparks are
+kept as **Geometry Nodes instances** of a tiny box or icosphere; the effect’s material reads their
+per-instance flags in the shader instead of realizing every particle into mesh geometry, which
+keeps render memory low.
 
 ### 3.3 Colours & Look
 
@@ -221,8 +228,8 @@ dissolve_fx/                  ← the extension package (this is what gets zippe
   operators.py                ← create, presets, camera, refresh bounds, keyframes, toggle, remove
   ui.py                       ← sidebar panels (draw functions separated for testability)
 .github/workflows/tests.yml   ← CI: builds, validates and tests on Blender 4.2, 4.5 and 5.3
-build.py                      ← builds dist/dissolve_fx-4.1.0.zip
-tests/test_addon.py           ← headless test-suite (26 tests)
+build.py                      ← builds dist/dissolve_fx-4.2.0.zip
+tests/test_addon.py           ← headless test-suite (27 tests)
 dist/                         ← built, validated install archive
 legacy/blender_v3.py          ← previous single-file add-on (3.1), kept for reference
 preview.png                   ← example render of the add-on
@@ -240,16 +247,17 @@ blender --background --factory-startup --python tests/test_addon.py
 
 # 2. Build and validate the extension
 python build.py
-blender --command extension validate dist\dissolve_fx-4.1.0.zip
+blender --command extension validate dist\dissolve_fx-4.2.0.zip
 
 # 3. End-to-end install test (optional, isolated user folder)
-blender --command extension install-file -r user_default -e dist\dissolve_fx-4.1.0.zip
+blender --command extension install-file -r user_default -e dist\dissolve_fx-4.2.0.zip
 ```
 
 The test-suite covers registration (including restricted startup data), creation, modifier inputs
 and modifier ordering, driver sync,
 geometry controls (Effect Amount, Viewport Density, Erosion), real dust/spark point counts,
-instanced particles (instance counts, per-instance shader flags, no polygon growth), full-range
+per-object Up / Down split (including different object heights and Refresh Bounds after moving a
+source), instanced particles (instance counts, per-instance shader flags, no polygon growth), full-range
 model colour mapping, built-in and user presets (including malformed files, atomic writes and
 delete-path safety), per-effect worlds and the background button, camera framing at extreme
 lengths, Refresh Bounds (including preserved controls, keyframes and look), render setup,
@@ -267,7 +275,11 @@ save/reload round trip.
   (`BLENDER_EEVEE_NEXT` on 4.2–4.5, `BLENDER_EEVEE` on 5.x), rather than trusting a static enum.
 - Extension registration tolerates Blender’s restricted startup data context: orphan cleanup runs
   after file load instead of during registration, so enabling the add-on on startup cannot fail.
-- Verified with the full 26-test headless suite on **Blender 4.2.0 LTS** and **Blender 5.3.0**
+- The Up / Down split is stored as `dfx_obj_zmin` / `dfx_obj_inv_height` attributes written on
+  each `Object Info` source branch, so every source object keeps its own height after Join
+  Geometry and Realize Instances; `Object Info` outputs are looked up by name because their socket
+  order differs between Blender versions.
+- Verified with the full 27-test headless suite on **Blender 4.2.0 LTS** and **Blender 5.3.0**
   (Windows). `.github/workflows/tests.yml` runs the same build, extension validation and suite on
   Blender 4.2.0, 4.5.0 and 5.3.0 on Linux for every push and pull request.
 

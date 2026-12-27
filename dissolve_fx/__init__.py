@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Dissolve FX",
     "author": "Dissolve FX Contributors",
-    "version": (4, 1, 0),
+    "version": (4, 2, 0),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar (N) > Dissolve FX",
     "description": "Pixel-sort streaks, point-cloud dust and floor glow for any mesh model",

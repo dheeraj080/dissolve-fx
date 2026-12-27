@@ -214,8 +214,16 @@ def gather_sources(context):
 
 
 def measure(context, objects):
+    """Measure the combined bounds and each source object's own bounds.
+
+    The combined values drive the camera, glow, colour ramps, dust rise and
+    erosion. Each item in the returned ``objects`` list carries the same
+    zmin/height formula applied to a single source object, so the particle split
+    can be per object.
+    """
     depsgraph = context.evaluated_depsgraph_get()
     low, high, area = Vector((1e18,) * 3), Vector((-1e18,) * 3), 0.0
+    objects_info = []
     for obj in objects:
         evaluated = obj.evaluated_get(depsgraph)
         mesh = evaluated.to_mesh()
@@ -224,18 +232,35 @@ def measure(context, objects):
         bm = bmesh.new()
         bm.from_mesh(mesh)
         bm.transform(evaluated.matrix_world)
-        area += sum(face.calc_area() for face in bm.faces)
+        obj_area = sum(face.calc_area() for face in bm.faces)
+        if obj_area <= 0.0 or not bm.verts:
+            bm.free()
+            evaluated.to_mesh_clear()
+            continue
+        obj_low, obj_high = Vector((1e18,) * 3), Vector((-1e18,) * 3)
         for vert in bm.verts:
             for i in range(3):
+                obj_low[i] = min(obj_low[i], vert.co[i])
+                obj_high[i] = max(obj_high[i], vert.co[i])
                 low[i] = min(low[i], vert.co[i])
                 high[i] = max(high[i], vert.co[i])
+        obj_size = max(obj_high - obj_low)
+        objects_info.append({
+            "object": obj,
+            "low": obj_low,
+            "high": obj_high,
+            "zmin": obj_low.z,
+            "height": max(obj_high.z - obj_low.z, obj_size * 0.3),
+        })
+        area += obj_area
         bm.free()
         evaluated.to_mesh_clear()
     if area <= 0.0 or low.x > high.x:
         return None
     size = max(high - low)
     return {"low": low, "high": high, "area": area, "size": size,
-            "zmin": low.z, "height": max(high.z - low.z, size * 0.3)}
+            "zmin": low.z, "height": max(high.z - low.z, size * 0.3),
+            "objects": objects_info}
 
 
 # ------------------------------------------------------------------------ cleanup
