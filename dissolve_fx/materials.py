@@ -37,7 +37,7 @@ def set_ramp(node, stops):
 
 
 def ramp_stops(node):
-    return [[round(el.position, 5), to_hex(el.color[:3])] for el in node.color_ramp.elements]
+    return [[round(el.position, 6), to_hex(el.color[:3])] for el in node.color_ramp.elements]
 
 
 # ---------------------------------------------------------------- node helpers

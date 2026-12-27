@@ -1,0 +1,66 @@
+{
+  "schema": 1,
+  "name": "Blue / Orange",
+  "description": "Warm orange base dissolving into a deep blue crown (reference look)",
+  "look": {
+    "streak_ramp": [
+      [
+        0.0,
+        "#ffd2c4"
+      ],
+      [
+        0.08,
+        "#ff6a2a"
+      ],
+      [
+        0.2,
+        "#ff8a55"
+      ],
+      [
+        0.28,
+        "#24358f"
+      ],
+      [
+        0.44,
+        "#4059c4"
+      ],
+      [
+        0.62,
+        "#8d93d8"
+      ],
+      [
+        0.85,
+        "#e0a6a8"
+      ]
+    ],
+    "model_ramp": [
+      [
+        0.0,
+        "#ff9a70"
+      ],
+      [
+        0.16,
+        "#8a3d4c"
+      ],
+      [
+        0.32,
+        "#171d48"
+      ],
+      [
+        0.5,
+        "#111a4a"
+      ],
+      [
+        1.0,
+        "#2c3f96"
+      ]
+    ],
+    "streak_opacity": 0.75,
+    "brightness": 1.0,
+    "mist_height": 0.42,
+    "floor_glow": 1.0,
+    "dust_color": "#1d2f8f",
+    "glow_color": "#ff7a50",
+    "background_color": "#e4e4ec"
+  }
+}

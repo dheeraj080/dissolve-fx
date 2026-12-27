@@ -1,86 +1,26 @@
-"""Operators: create, presets, camera, render setup, editing helpers, remove."""
+"""Operators: thin wrappers over the scripting API, camera, render setup and cleanup."""
 
 import math
 import os
+import tempfile
 import traceback
 
 import bpy
 from mathutils import Vector
 
-from . import core, geometry, materials, presets
+from . import api, core, geometry, materials, presets
 
 DEFAULT_PRESET = "REFERENCE"
 
 
+def _default_recipe_path(effect):
+    stem = presets._slugify(effect.name) if effect is not None else "recipe"
+    if bpy.data.filepath:
+        return f"//recipes/{stem}.json"
+    return os.path.join(tempfile.gettempdir(), "dfx_recipes", stem + ".json")
+
+
 # ------------------------------------------------------------------ creation
-def _build_effect(context, sources, info, preset_id):
-    scene = context.scene
-    uid = core.new_uid()
-
-    effect = bpy.data.objects.new("Dissolve FX", bpy.data.meshes.new("Dissolve FX"))
-    core.tag(effect, uid, core.ROLE_EFFECT)
-    core.tag(effect.data, uid, core.ROLE_MESH_EFFECT)
-    core.track_effect(uid, effect)
-    scene.collection.objects.link(effect)
-    effect["dfx_bounds"] = [*info["low"], *info["high"]]
-    effect["dfx_show_source"] = 0
-
-    try:
-        # Source collection (linked into the scene so Collection Info always evaluates)
-        coll = bpy.data.collections.new(f"DFX Source {effect.name}")
-        core.tag(coll, uid, core.ROLE_COLLECTION)
-        scene.collection.children.link(coll)
-        for obj in sources:
-            coll.objects.link(obj)
-
-        solid = materials.make_model_material(f"DFX {effect.name} - Model", uid,
-                                              info["zmin"], info["height"])
-        streak = materials.make_streak_material(f"DFX {effect.name} - Streaks", uid,
-                                                info["zmin"], info["height"])
-        materials.link_look_drivers(streak, solid)
-
-        ng = geometry.build_tree(f"DFX {effect.name} - Nodes", info, solid, streak, uid)
-        mod = effect.modifiers.new("Dissolve FX", 'NODES')
-        mod.node_group = ng
-
-        # Floor glow plane
-        center = (info["low"] + info["high"]) / 2
-        extent = info["high"] - info["low"]
-        glow_mat = materials.make_glow_material(f"DFX {effect.name} - Glow", uid, "#ff7a50")
-        glow = materials.make_glow_object(f"DFX Glow {effect.name}", glow_mat, center,
-                                          extent.x * 1.3, extent.y * 1.3,
-                                          info["zmin"] - info["height"] * 0.03, uid)
-        scene.collection.objects.link(glow)
-
-        # Hide the originals, remembering their previous visibility
-        for obj in sources:
-            obj["dfx_prev_hide_viewport"] = int(obj.hide_get())
-            obj["dfx_prev_hide_render"] = int(obj.hide_render)
-            core.tag(obj, uid, core.ROLE_SOURCE)
-            try:
-                obj.hide_set(True)
-            except Exception:
-                pass
-            obj.hide_render = True
-
-        preset = presets.get_preset(preset_id) or presets.get_preset(DEFAULT_PRESET)
-        presets.apply_look(scene, effect, preset)
-
-        # Many see-through layers overlap, so raise the transparency limits
-        try:
-            scene.cycles.transparent_max_bounces = max(scene.cycles.transparent_max_bounces, 96)
-        except Exception:
-            pass
-        try:
-            scene.eevee.taa_render_samples = max(scene.eevee.taa_render_samples, 96)
-        except Exception:
-            pass
-    except Exception:
-        core.remove_effect(scene, effect)
-        raise
-    return effect
-
-
 class DFX_OT_create(bpy.types.Operator):
     bl_idname = "dfx.create"
     bl_label = "Create Effect from Selection"
@@ -92,29 +32,21 @@ class DFX_OT_create(bpy.types.Operator):
         if context.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
         sources = core.gather_sources(context)
-        info = core.measure(context, sources) if sources else None
-        if info is None:
-            self.report({'WARNING'}, "Select a mesh model with faces first (convert curves/text to mesh)")
-            return {'CANCELLED'}
-        scene = context.scene
+        preset_id = context.scene.dfx_preset
+        if presets.preset_recipe(preset_id) is None:
+            preset_id = DEFAULT_PRESET
         try:
-            effect = _build_effect(context, sources, info, scene.dfx_preset)
+            api.create_effect(sources=sources, recipe=preset_id, make_active=True)
+        except ValueError as exc:
+            self.report({'WARNING'}, str(exc))
+            return {'CANCELLED'}
+        except api.RecipeError as exc:
+            self.report({'WARNING'}, f"Could not build the effect: {exc}")
+            return {'CANCELLED'}
         except Exception as exc:
             traceback.print_exc()
             self.report({'ERROR'}, f"Could not build the effect: {exc}")
             return {'CANCELLED'}
-
-        core.set_active(scene, effect)
-        try:
-            bpy.ops.object.select_all(action='DESELECT')
-        except Exception:
-            for obj in context.selected_objects:
-                obj.select_set(False)
-        try:
-            effect.select_set(True)
-            context.view_layer.objects.active = effect
-        except Exception:
-            pass
         self.report({'INFO'}, "Effect created. Switch the viewport to Rendered shading to see it")
         return {'FINISHED'}
 
@@ -195,6 +127,108 @@ class DFX_OT_open_presets_folder(bpy.types.Operator):
             bpy.ops.wm.path_open(filepath=presets.PRESET_DIR)
         except Exception:
             self.report({'INFO'}, f"Presets folder: {presets.PRESET_DIR}")
+        return {'FINISHED'}
+
+
+# ------------------------------------------------------------------ recipe files
+class DFX_OT_recipe_apply_file(bpy.types.Operator):
+    bl_idname = "dfx.recipe_apply_file"
+    bl_label = "Apply Recipe File"
+    bl_description = ("Apply a schema-1 recipe (.json) to the active effect: shape, look and "
+                      "any unknown keys are updated; the file is remembered for Reload Recipe")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    filepath: bpy.props.StringProperty(name="Recipe File", subtype='FILE_PATH')
+    filter_glob: bpy.props.StringProperty(default="*.json", options={'HIDDEN'})
+
+    def invoke(self, context, event):
+        if core.active_effect(context) is None:
+            self.report({'WARNING'}, "Select or create a Dissolve FX effect first")
+            return {'CANCELLED'}
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        effect = core.active_effect(context)
+        if effect is None:
+            self.report({'WARNING'}, "Select or create a Dissolve FX effect first")
+            return {'CANCELLED'}
+        path = (self.filepath or "").strip()
+        if not path:
+            self.report({'WARNING'}, "No recipe file selected")
+            return {'CANCELLED'}
+        try:
+            mode = api.apply_recipe(effect, path)
+        except api.RecipeError as exc:
+            self.report({'WARNING'}, f"Recipe not applied: {exc}")
+            return {'CANCELLED'}
+        if mode == "noop":
+            self.report({'WARNING'}, "Recipe has no shape or look values to apply")
+            return {'CANCELLED'}
+        core.set_active(context.scene, effect)
+        self.report({'INFO'}, f"Applied recipe {os.path.basename(path)}")
+        return {'FINISHED'}
+
+
+class DFX_OT_recipe_export(bpy.types.Operator):
+    bl_idname = "dfx.recipe_export"
+    bl_label = "Export Recipe"
+    bl_description = ("Save the active effect's current shape and look as a canonical schema-1 "
+                      "recipe (.json) that can be committed to version control")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    filepath: bpy.props.StringProperty(name="Recipe File", subtype='FILE_PATH')
+    filter_glob: bpy.props.StringProperty(default="*.json", options={'HIDDEN'})
+
+    def invoke(self, context, event):
+        effect = core.active_effect(context)
+        if effect is None:
+            self.report({'WARNING'}, "Select or create a Dissolve FX effect first")
+            return {'CANCELLED'}
+        if not self.filepath:
+            self.filepath = _default_recipe_path(effect)
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        effect = core.active_effect(context)
+        if effect is None:
+            self.report({'WARNING'}, "Select or create a Dissolve FX effect first")
+            return {'CANCELLED'}
+        path = (self.filepath or "").strip() or _default_recipe_path(effect)
+        try:
+            written = api.write_recipe(effect, path)
+        except api.RecipeError as exc:
+            self.report({'WARNING'}, f"Recipe not exported: {exc}")
+            return {'CANCELLED'}
+        self.report({'INFO'}, f"Recipe exported to {written}")
+        return {'FINISHED'}
+
+
+class DFX_OT_recipe_reload(bpy.types.Operator):
+    bl_idname = "dfx.recipe_reload"
+    bl_label = "Reload Recipe"
+    bl_description = "Re-read the effect's recipe file from disk and apply it again"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        effect = core.active_effect(context)
+        return bool(effect is not None and effect.get("dfx_recipe_source"))
+
+    def execute(self, context):
+        effect = core.active_effect(context)
+        if effect is None:
+            return {'CANCELLED'}
+        try:
+            mode = api.reload_recipe(effect)
+        except api.RecipeError as exc:
+            self.report({'WARNING'}, f"Recipe not reloaded: {exc}")
+            return {'CANCELLED'}
+        if mode == "noop":
+            self.report({'WARNING'}, "Recipe has no shape or look values to apply")
+            return {'CANCELLED'}
+        self.report({'INFO'}, "Recipe reloaded from disk")
         return {'FINISHED'}
 
 
@@ -471,6 +505,9 @@ CLASSES = (
     DFX_OT_preset_save,
     DFX_OT_preset_delete,
     DFX_OT_open_presets_folder,
+    DFX_OT_recipe_apply_file,
+    DFX_OT_recipe_export,
+    DFX_OT_recipe_reload,
     DFX_OT_reset_shape,
     DFX_OT_keyframe_reveal,
     DFX_OT_toggle_source,

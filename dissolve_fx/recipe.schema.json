@@ -1,0 +1,173 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Dissolve FX recipe",
+  "description": "Versioned, scriptable look and shape recipe for the Dissolve FX Blender add-on.",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "type": "integer",
+      "const": 1
+    },
+    "name": {
+      "type": "string"
+    },
+    "description": {
+      "type": "string"
+    },
+    "shape": {
+      "type": "object",
+      "properties": {
+        "effect_amount": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "erode_top": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "seed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000
+        },
+        "streak_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 300000
+        },
+        "streak_width": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 10.0
+        },
+        "column_spacing": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 5.0
+        },
+        "streak_length_up": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 3.0
+        },
+        "streak_length_down": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 3.0
+        },
+        "up_down_split": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "dust_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 500000
+        },
+        "dust_size": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 10.0
+        },
+        "dust_height": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 5.0
+        },
+        "spark_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000
+        },
+        "viewport_density": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        }
+      },
+      "additionalProperties": true
+    },
+    "look": {
+      "type": "object",
+      "properties": {
+        "streak_ramp": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "type": "array",
+            "prefixItems": [
+              {
+                "type": "number",
+                "minimum": 0.0,
+                "maximum": 1.0
+              },
+              {
+                "type": "string",
+                "pattern": "^#[0-9a-fA-F]{6}$"
+              }
+            ],
+            "minItems": 2,
+            "maxItems": 2
+          }
+        },
+        "model_ramp": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "type": "array",
+            "prefixItems": [
+              {
+                "type": "number",
+                "minimum": 0.0,
+                "maximum": 1.0
+              },
+              {
+                "type": "string",
+                "pattern": "^#[0-9a-fA-F]{6}$"
+              }
+            ],
+            "minItems": 2,
+            "maxItems": 2
+          }
+        },
+        "streak_opacity": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "brightness": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 10.0
+        },
+        "mist_height": {
+          "type": "number",
+          "minimum": 0.005,
+          "maximum": 1.0
+        },
+        "floor_glow": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 10.0
+        },
+        "dust_color": {
+          "type": "string",
+          "pattern": "^#[0-9a-fA-F]{6}$"
+        },
+        "glow_color": {
+          "type": "string",
+          "pattern": "^#[0-9a-fA-F]{6}$"
+        },
+        "background_color": {
+          "type": "string",
+          "pattern": "^#[0-9a-fA-F]{6}$"
+        }
+      },
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": true
+}

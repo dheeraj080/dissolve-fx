@@ -1,5 +1,38 @@
 # Changelog
 
+## 4.3.0 — Recipes, scripting & version control (Phase 1 foundation)
+
+- **Pure-Python control registry** (`dissolve_fx/registry.py`): the 14 shape controls and 9 look
+  controls are declared once (key, kind, default, range, label, description, binding and node/socket
+  mapping). Validation, JSON Schema, Geometry Nodes interface metadata and look apply/capture are
+  driven from it. Existing socket labels, modifier identifiers and the `GEO_CONTROLS` /
+  `GEO_BY_KEY` helpers keep working unchanged, so the default look and node tree match 4.2.0.
+- **Recipe format (`schema: 1`)** (`dissolve_fx/recipe.py`): validated JSON recipes with `shape`
+  and `look` sections, strict validation collecting every error with its key path, lenient mode
+  for user presets, partial-recipe patch semantics, unknown-key preservation for forward
+  compatibility, automatic v0 flat-preset migration, canonical deterministic serialization
+  (fixed key order, floats rounded to 6 decimals, sorted ramp stops, LF endings, trailing newline)
+  and atomic writes.
+- **CLI without Blender:** `python -m dissolve_fx.recipe check|format|migrate|schema`, plus the
+  generated and committed `dissolve_fx/recipe.schema.json` for editors and CI.
+- **Python API** (`dissolve_fx.api`): `create_effect`, `apply_recipe`, `capture_recipe`,
+  `write_recipe`, `read_recipe`, `resolve_recipe`, `reload_recipe`, `list_presets`, `controls`,
+  `get_control`, `set_control`, `keyframe_control`, `refresh_bounds` and `remove_effect`.
+- **Self-describing effects:** every effect stores its canonical current recipe in `dfx_recipe`
+  plus `dfx_recipe_source` and `dfx_recipe_scope`; the snapshot survives bounds refresh, parameter
+  edits, preset applies and `.blend` save/reload.
+- **Presets as recipes:** built-in looks ship as `dissolve_fx/presets/{REFERENCE,CYBER,EMERALD,MONO}.json`;
+  new user presets are written as schema-1 look recipes; existing flat user preset files load via
+  migration. Legacy `presets.*` helpers keep their signatures and behavior.
+- **UI and operators:** **Apply Recipe File…**, **Export Recipe…** and **Reload Recipe** buttons in
+  the main panel, backed by `dfx.recipe_apply_file`, `dfx.recipe_export` and `dfx.recipe_reload`.
+- **Lazy add-on package:** `registry.py` and `recipe.py` import without Blender.
+- **Build and CI:** `build.py` regenerates `recipe.schema.json`, strict-validates every packaged
+  preset and builds `dist/dissolve_fx-4.3.0.zip`; CI runs the pure-Python suite before building.
+- **Tests and docs:** new pure-Python `tests/test_recipe.py` (12 tests) and 10 new Blender tests
+  (37 total); README section “Recipes, scripting & version control” and headless examples in
+  `examples/`.
+
 ## 4.2.0 — Per-object particle split
 
 - **Up / Down Split is evaluated per source object:** every selected mesh is split at its own

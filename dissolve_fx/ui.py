@@ -1,6 +1,8 @@
 """Sidebar UI. The draw functions are kept separate from the Panel classes so
 they can be smoke-tested with a mock layout in headless Blender."""
 
+import os
+
 import bpy
 
 from . import core, geometry, presets
@@ -62,6 +64,15 @@ def draw_main(layout, context):
     row.operator("dfx.camera", text="Camera", icon='CAMERA_DATA')
     row.operator("dfx.render_setup", text="Render Setup", icon='RENDER_STILL')
     col.operator("dfx.refresh_bounds", text="Refresh Bounds & Camera", icon='FILE_REFRESH')
+
+    row = col.row(align=True)
+    row.operator("dfx.recipe_apply_file", text="Apply Recipe File…", icon='FILEBROWSER')
+    row.operator("dfx.recipe_export", text="Export Recipe…", icon='EXPORT')
+    source = effect.get("dfx_recipe_source")
+    if source:
+        row = col.row(align=True)
+        row.label(text=f"Recipe: {os.path.basename(source)}", icon='FILE')
+        row.operator("dfx.recipe_reload", text="Reload Recipe", icon='FILE_REFRESH')
     col.operator("dfx.remove", icon='TRASH')
 
 

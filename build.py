@@ -2,6 +2,10 @@
 
 Usage:  python build.py
 Output: dist/dissolve_fx-<version>.zip  (install via Add-ons > Install from Disk)
+
+Before zipping it regenerates ``dissolve_fx/recipe.schema.json`` from the control
+registry and strictly validates every packaged preset recipe, so a broken recipe
+or stale schema fails the build.
 """
 
 import os
@@ -11,9 +15,14 @@ import zipfile
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 PACKAGE_DIR = os.path.join(ROOT, "dissolve_fx")
+PRESETS_DIR = os.path.join(PACKAGE_DIR, "presets")
+SCHEMA_PATH = os.path.join(PACKAGE_DIR, "recipe.schema.json")
 DIST_DIR = os.path.join(ROOT, "dist")
 SKIP_DIRS = {"__pycache__", ".git", ".idea", ".vscode"}
 SKIP_SUFFIXES = (".pyc", ".pyo", ".pyd")
+
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
 
 
 def read_version():
@@ -30,8 +39,47 @@ def read_version():
         return match.group(1)
 
 
+def write_schema():
+    """Regenerate dissolve_fx/recipe.schema.json from the control registry."""
+    from dissolve_fx import recipe
+    text = recipe.schema_text()
+    current = None
+    if os.path.isfile(SCHEMA_PATH):
+        with open(SCHEMA_PATH, "r", encoding="utf-8", newline="") as handle:
+            current = handle.read()
+    if current != text:
+        with open(SCHEMA_PATH, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+        print(f"Updated {os.path.relpath(SCHEMA_PATH, ROOT)}")
+    return SCHEMA_PATH
+
+
+def validate_presets():
+    """Strictly validate every packaged preset recipe (fails on any error)."""
+    from dissolve_fx import recipe
+    if not os.path.isdir(PRESETS_DIR):
+        raise RuntimeError(f"Presets folder is missing: {PRESETS_DIR}")
+    count = 0
+    for filename in sorted(os.listdir(PRESETS_DIR)):
+        if not filename.lower().endswith(".json"):
+            continue
+        path = os.path.join(PRESETS_DIR, filename)
+        try:
+            recipe.read_recipe_file(path, strict=True)
+        except recipe.RecipeError as exc:
+            raise RuntimeError(f"Invalid preset {filename}: {exc}") from None
+        count += 1
+    if not count:
+        raise RuntimeError("No preset recipes found")
+    print(f"Validated {count} preset recipes")
+    return count
+
+
 def build():
     version = read_version()
+    write_schema()
+    validate_presets()
+    # Import after the schema/validation step so the archive includes the regenerated files.
     os.makedirs(DIST_DIR, exist_ok=True)
     target = os.path.join(DIST_DIR, f"dissolve_fx-{version}.zip")
     count = 0

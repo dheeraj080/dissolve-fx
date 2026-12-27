@@ -1,0 +1,50 @@
+{
+  "schema": 1,
+  "name": "Cyber Night",
+  "description": "Neon cyan and violet on a near-black background",
+  "look": {
+    "streak_ramp": [
+      [
+        0.0,
+        "#c9f6ff"
+      ],
+      [
+        0.18,
+        "#00d5ff"
+      ],
+      [
+        0.45,
+        "#2a1b6e"
+      ],
+      [
+        0.68,
+        "#b32ad6"
+      ],
+      [
+        1.0,
+        "#ff8fd0"
+      ]
+    ],
+    "model_ramp": [
+      [
+        0.0,
+        "#48cfe6"
+      ],
+      [
+        0.3,
+        "#10143a"
+      ],
+      [
+        1.0,
+        "#4a1d72"
+      ]
+    ],
+    "streak_opacity": 0.8,
+    "brightness": 1.05,
+    "mist_height": 0.35,
+    "floor_glow": 1.1,
+    "dust_color": "#5fd8ff",
+    "glow_color": "#00bfff",
+    "background_color": "#07070f"
+  }
+}

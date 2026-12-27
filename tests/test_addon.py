@@ -11,6 +11,7 @@ import json
 import math
 import os
 import sys
+import shutil
 import tempfile
 import traceback
 
@@ -24,7 +25,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 import dissolve_fx  # noqa: E402
-from dissolve_fx import core, geometry, materials, operators, presets, ui  # noqa: E402
+from dissolve_fx import api, core, geometry, materials, operators, presets, recipe, registry, ui  # noqa: E402
 
 RESULTS = []
 
@@ -1147,6 +1148,559 @@ def test_roundtrip():
         os.remove(path)
     except OSError:
         pass
+
+
+# ------------------------------------------------------------------ recipe API tests
+def _alt_control_value(control):
+    """A valid non-default value for a registry control (for round-trip tests)."""
+    if control.kind == "float":
+        default = float(control.default)
+        low, high = float(control.minimum), float(control.maximum)
+        if default > low + 1e-9:
+            value = low + (default - low) * 0.5
+        else:
+            value = low + (high - low) * 0.25
+        return round(value, 3)
+    if control.kind == "int":
+        return int(control.default) + 7
+    if control.kind == "color":
+        return "#123abc"
+    if control.kind == "ramp":
+        return [[0.0, "#112233"], [0.4, "#a0b0c0"], [1.0, "#fedcba"]]
+    raise AssertionError(f"no alternate value for {control.key}")
+
+
+def _normalized(section, name, value):
+    return recipe.validate_recipe({section: {name: value}})[section][name]
+
+
+def _tmp_dir():
+    return tempfile.mkdtemp(prefix="dfx_addon_test_")
+
+
+def _recipe_errors(fn, *args, **kwargs):
+    try:
+        fn(*args, **kwargs)
+    except api.RecipeError as exc:
+        return exc
+    raise AssertionError("expected api.RecipeError")
+
+
+@test("api: create from dict, preset id and file; capture matches; invalid input leaves nothing")
+def test_api_create_capture():
+    fresh_scene()
+    model = make_temple()
+    raw = {"schema": 1, "name": "Hero", "description": "api test",
+           "shape": {"streak_count": 4321, "dust_count": 21000},
+           "look": {"brightness": 1.3, "dust_color": "#123456"}}
+    fx = api.create_effect(sources=[model], recipe=raw, name="Hero FX")
+    assert fx is not None and fx.name == "Hero FX" and fx.get("dfx_role") == core.ROLE_EFFECT
+    assert json.loads(fx["dfx_recipe"]) == api.capture_recipe(fx)
+    captured = api.capture_recipe(fx)
+    assert captured["schema"] == 1 and captured["name"] == "Hero" and captured["description"] == "api test"
+    assert captured["shape"] == {**registry.default_section("shape"), **raw["shape"]}
+    for key, value in raw["look"].items():
+        assert captured["look"][key] == value, (key, captured["look"][key])
+    # omitted look keys start from the reference look, not the bare node defaults
+    assert captured["look"]["streak_ramp"] == registry.default_section("look")["streak_ramp"]
+    assert captured["look"]["background_color"] == registry.default_section("look")["background_color"]
+    assert recipe.dump_recipe(captured) == fx["dfx_recipe"]
+    assert fx.get("dfx_recipe_source", "") in ("", None)
+    assert list(fx["dfx_recipe_scope"]) == ["shape", "look"]
+    api.remove_effect(fx)
+    assert model.get("dfx_uid") is None and model.hide_get() is False
+
+    # preset id: look-only, shape stays at defaults
+    fx2 = api.create_effect(sources=[model], recipe="EMERALD")
+    for key, value in presets.BUILTIN_RECIPES["EMERALD"]["look"].items():
+        assert api.get_control(fx2, f"look.{key}") == value, key
+    assert api.capture_recipe(fx2)["shape"] == registry.default_section("shape")
+    assert fx2.get("dfx_recipe_source", "") in ("", None)
+    api.remove_effect(fx2)
+
+    # file path (strict validation applies)
+    folder = _tmp_dir()
+    try:
+        path = os.path.join(folder, "hero.json")
+        assert api.write_recipe(raw, path) == os.path.abspath(path)
+        fx3 = api.create_effect(sources=[model], recipe=path)
+        assert fx3["dfx_recipe_source"] == path
+        assert api.capture_recipe(fx3) == captured
+        assert json.loads(fx3["dfx_recipe"]) == captured
+        api.remove_effect(fx3)
+
+        # unknown keys/metadata only recipe is preserved in the snapshot too
+        fx4 = api.create_effect(sources=[model], recipe={"schema": 1, "name": "Meta",
+                                                         "future_section": {"a": 1}})
+        snap = json.loads(fx4["dfx_recipe"])
+        assert snap["name"] == "Meta" and snap["future_section"] == {"a": 1}
+        assert api.capture_recipe(fx4)["look"] == registry.default_section("look")
+        api.remove_effect(fx4)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+    # recipe=None reproduces the reference look
+    fx5 = api.create_effect(sources=[model], recipe=None)
+    assert api.capture_recipe(fx5)["look"] == registry.default_section("look")
+    api.remove_effect(fx5)
+
+    # invalid input fails before creating anything and leaves no leftovers
+    existing = [o for o in bpy.data.objects if o.get("dfx_role") == core.ROLE_EFFECT]
+    for bad in ({"schema": 1, "look": {"brightness": "nope"}},
+                {"schema": 1, "shape": {"seed": 1.5}},
+                "NOT_A_PRESET", os.path.join(folder, "missing.json")):
+        _recipe_errors(api.create_effect, sources=[model], recipe=bad)
+    assert [o for o in bpy.data.objects if o.get("dfx_role") == core.ROLE_EFFECT] == existing
+    assert model.get("dfx_uid") is None and model.hide_get() is False
+
+
+@test("api: set_control/get_control/controls round-trip every registry control")
+def test_api_controls():
+    effect = make_effect()
+    mod = core.get_modifier(effect)
+    ng = mod.node_group
+    for control in registry.CONTROLS:
+        alt = _alt_control_value(control)
+        want = _normalized(control.section, control.name, alt)
+        assert api.get_control(effect, control.key) == _normalized(
+            control.section, control.name, api.get_control(effect, control.key))
+        returned = api.set_control(effect, control.key, alt)
+        assert returned == want, (control.key, returned, want)
+        assert api.get_control(effect, control.key) == want, (control.key, api.get_control(effect, control.key), want)
+        assert api.controls(effect)[control.key] == want, control.key
+        if control.binding == "gn_input":
+            sock = core.find_socket(ng, control.gn_label)
+            assert sock is not None, control.gn_label
+            assert abs(core.get_input(mod, sock) - float(want)) < 1e-4, (control.key, core.get_input(mod, sock))
+        else:
+            live = recipe.validate_recipe({"look": presets.capture_look_values(effect)})
+            assert live["look"][control.name] == want, (control.key, live["look"][control.name], want)
+        snapshot = json.loads(effect["dfx_recipe"])
+        assert snapshot[control.section][control.name] == want, control.key
+    # everything is visible through one controls() call
+    all_values = api.controls(effect)
+    assert set(all_values) == {control.key for control in registry.CONTROLS}
+    assert api.capture_recipe(effect)["shape"] == {c.name: all_values[c.key]
+                                                    for c in registry.section_controls("shape")}
+    assert api.capture_recipe(effect)["look"] == {c.name: all_values[c.key]
+                                                  for c in registry.section_controls("look")}
+
+    # invalid values raise and leave the live value untouched
+    before = api.get_control(effect, "shape.seed")
+    exc = _recipe_errors(api.set_control, effect, "shape.seed", -5)
+    assert exc.errors[0][0] == "shape.seed" and api.get_control(effect, "shape.seed") == before
+    for key, bad in (("shape.effect_amount", 2.0), ("shape.seed", 1.5), ("shape.streak_count", "many"),
+                     ("look.brightness", "x"), ("look.brightness", 99), ("look.dust_color", "red"),
+                     ("look.streak_ramp", [[0.0, "#000000"]]),
+                     ("look.streak_ramp", [[2.0, "#000000"], [1.0, "#ffffff"]]),
+                     ("look.floor_glow", None), ("shape.nope", 1), ("look.nope", 1)):
+        _recipe_errors(api.set_control, effect, key, bad)
+    _recipe_errors(api.get_control, effect, "shape.nope")
+    _recipe_errors(api.controls, None)
+    _recipe_errors(api.set_control, None, "shape.seed", 1)
+    # the rejected batch did not change anything
+    assert api.capture_recipe(effect)["shape"]["seed"] == before
+    assert 0.0 <= api.get_control(effect, "look.brightness") <= 10.0
+
+
+@test("api: keyframe_control animates Geometry Nodes inputs and rejects other bindings")
+def test_api_keyframes():
+    effect = make_effect()
+    scene = bpy.context.scene
+    scene.frame_start, scene.frame_end = 1, 20
+    scene.frame_set(1)
+    assert api.keyframe_control(effect, "shape.effect_amount", 1, 0.0) == 0.0
+    assert api.keyframe_control(effect, "shape.effect_amount", 20, 1.0) == 1.0
+    scene.frame_set(1)
+    bpy.context.view_layer.update()
+    assert abs(api.get_control(effect, "shape.effect_amount") - 0.0) < 1e-4
+    scene.frame_set(10)
+    bpy.context.view_layer.update()
+    mid = api.get_control(effect, "shape.effect_amount")
+    assert 0.3 < mid < 0.7, mid
+    scene.frame_set(20)
+    bpy.context.view_layer.update()
+    assert abs(api.get_control(effect, "shape.effect_amount") - 1.0) < 1e-4
+    # value=None keys the current value (int controls pick the current integer)
+    scene.frame_set(5)
+    bpy.context.view_layer.update()
+    current = api.get_control(effect, "shape.streak_count")
+    assert api.keyframe_control(effect, "shape.streak_count", 5) == int(current)
+    scene.frame_set(12)
+    bpy.context.view_layer.update()
+    assert abs(api.get_control(effect, "shape.streak_count") - int(current)) < 1e-4
+    # only gn_input bindings can be keyframed
+    for key, value in (("look.brightness", 1.0), ("look.dust_color", "#112233"),
+                       ("look.streak_ramp", [[0.0, "#000000"], [1.0, "#ffffff"]])):
+        _recipe_errors(api.keyframe_control, effect, key, 1, value)
+    _recipe_errors(api.keyframe_control, effect, "shape.effect_amount", 1, 2.0)
+    _recipe_errors(api.keyframe_control, effect, "shape.nope", 1, 1.0)
+    if effect.animation_data:
+        effect.animation_data_clear()
+    scene.frame_set(1)
+    api.set_control(effect, "shape.effect_amount", 1.0)
+
+
+@test("api: write_recipe/read_recipe are canonical and atomic; // resolves after saving .blend")
+def test_api_write_read():
+    effect = make_effect()
+    folder = _tmp_dir()
+    try:
+        # unsaved .blend: a '//' path raises a clear error
+        exc = _recipe_errors(api.write_recipe, effect, "//nope.json")
+        assert "save the .blend" in str(exc), str(exc)
+        assert api.apply_recipe(effect, {"schema": 1, "name": "Saved Recipe",
+                                         "description": "written by test",
+                                         "look": {"dust_color": "#112233"}}) == "live"
+        api.set_control(effect, "shape.seed", 42)
+        api.set_control(effect, "look.streak_ramp",
+                        [[0.0, "#102030"], [0.5, "#a0b0c0"], [1.0, "#fedcba"]])
+        blend = os.path.join(folder, "scene.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=blend)
+        expected = api.capture_recipe(effect)
+        written = api.write_recipe(effect, "//recipes/hero.json")
+        target = os.path.join(folder, "recipes", "hero.json")
+        assert written == os.path.abspath(target) and os.path.isfile(target)
+        with open(target, "r", encoding="utf-8", newline="") as handle:
+            text = handle.read()
+        assert "\r" not in text and text.endswith("\n") and not text.endswith("\n\n")
+        assert text == recipe.dumps_canonical(expected), "capture != canonical file text"
+        assert sorted(os.listdir(os.path.dirname(target))) == ["hero.json"]
+        assert not any(name.endswith(".tmp") for name in os.listdir(folder))
+        data = api.read_recipe("//recipes/hero.json")
+        assert data == expected and data["schema"] == 1 and data["name"] == "Saved Recipe"
+        assert data["shape"]["seed"] == 42 and data["look"]["dust_color"] == "#112233"
+
+        # read back into a second effect: identical snapshot and captured recipe
+        cube = add_box("Second Model", (4, 0, 0.5), (1, 1, 1))
+        second = api.create_effect(sources=[cube], recipe="//recipes/hero.json")
+        assert second["dfx_recipe_source"] == "//recipes/hero.json"
+        assert api.capture_recipe(second) == expected
+        assert second["dfx_recipe"] == effect["dfx_recipe"]
+        api.remove_effect(second)
+
+        # dict targets validate and write canonically too
+        dict_path = os.path.join(folder, "dict.json")
+        assert api.write_recipe({"name": "Dict", "shape": {"seed": 3}}, dict_path) == os.path.abspath(dict_path)
+        loaded = api.read_recipe(dict_path)
+        assert loaded == recipe.validate_recipe({"name": "Dict", "shape": {"seed": 3}})
+        dict_bad = os.path.join(folder, "bad.json")
+        _recipe_errors(api.write_recipe, {"schema": 1, "look": {"brightness": "x"}}, dict_bad)
+        assert not os.path.exists(dict_bad)
+        _recipe_errors(api.write_recipe, "not-an-effect-or-dict", dict_bad)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+@test("api: apply_recipe patches sections atomically; scene sections stay untouched")
+def test_api_apply_sections():
+    effect = make_effect()
+    scene = bpy.context.scene
+    base = {"schema": 1, "name": "Base", "shape": {"streak_count": 4321, "dust_count": 21000},
+            "look": {"brightness": 1.3, "glow_color": "#123456"},
+            "future_top": {"keep": [1, 2]}}
+    assert api.apply_recipe(effect, base) == "live"
+    snap = json.loads(effect["dfx_recipe"])
+    assert snap["future_top"] == {"keep": [1, 2]} and snap["name"] == "Base"
+
+    # look-only patch keeps shape, other look keys and metadata
+    assert api.apply_recipe(effect, {"look": {"streak_opacity": 0.42,
+                                              "unknown_look_key": 5}}) == "live"
+    assert api.get_control(effect, "shape.streak_count") == 4321
+    assert api.get_control(effect, "look.brightness") == 1.3
+    assert api.get_control(effect, "look.streak_opacity") == 0.42
+    cap = api.capture_recipe(effect)
+    assert cap["look"]["unknown_look_key"] == 5 and cap["future_top"] == {"keep": [1, 2]}
+    assert cap["name"] == "Base" and cap["look"]["glow_color"] == "#123456"
+    assert cap["shape"]["streak_count"] == 4321
+    assert effect.get("dfx_recipe_source", "") in ("", None)
+
+    # shape-only patch keeps the look
+    assert api.apply_recipe(effect, {"shape": {"seed": 77}}) == "live"
+    assert api.get_control(effect, "shape.seed") == 77
+    assert api.get_control(effect, "shape.streak_count") == 4321
+    assert api.get_control(effect, "look.streak_opacity") == 0.42
+
+    # explicit sections restrict which effect sections are applied
+    both = {"shape": {"streak_count": 55}, "look": {"brightness": 2.2}}
+    assert api.apply_recipe(effect, both, sections=("look",)) == "live"
+    assert api.get_control(effect, "look.brightness") == 2.2
+    assert api.get_control(effect, "shape.streak_count") == 4321
+    assert api.apply_recipe(effect, both, sections="shape") == "live"
+    assert api.get_control(effect, "shape.streak_count") == 55
+    assert api.get_control(effect, "look.brightness") == 2.2
+
+    # an invalid recipe is rejected as a whole: no half-applied values
+    before = api.capture_recipe(effect)
+    _recipe_errors(api.apply_recipe, effect, {"shape": {"seed": 999},
+                                              "look": {"brightness": "nope"}})
+    assert api.get_control(effect, "shape.seed") == 77
+    assert api.capture_recipe(effect) == before
+
+    # camera/render are not available sections in this release: explicit requests fail clearly
+    prior = (scene.render.resolution_x, scene.render.resolution_y, scene.render.engine)
+    scene_recipe = {"schema": 1, "camera": {"lens": 50}, "render": {"resolution_x": 640},
+                    "look": {"brightness": 1.5}}
+    for bad in ("camera", "render", ("look", "camera"), ("bogus",)):
+        exc = _recipe_errors(api.apply_recipe, effect, scene_recipe, sections=bad)
+        assert "camera" in str(exc) or "render" in str(exc) or "bogus" in str(exc), str(exc)
+    assert api.get_control(effect, "look.brightness") == 2.2  # section check happens before applying
+    # default apply ignores and preserves unknown scene sections without touching the scene
+    assert api.apply_recipe(effect, scene_recipe) == "live"
+    assert api.get_control(effect, "look.brightness") == 1.5
+    cap = api.capture_recipe(effect)
+    assert cap["camera"] == {"lens": 50} and cap["render"] == {"resolution_x": 640}
+    assert (scene.render.resolution_x, scene.render.resolution_y, scene.render.engine) == prior
+    assert api.apply_recipe(effect, scene_recipe, sections="all") == "live"
+    assert (scene.render.resolution_x, scene.render.resolution_y, scene.render.engine) == prior
+    # a metadata/unknown-only recipe is a no-op for an existing effect
+    assert api.apply_recipe(effect, {"name": "Only Metadata", "future": 1}) == "noop"
+    assert api.capture_recipe(effect)["name"] == "Base"
+    # bad recipe refs / effect objects
+    _recipe_errors(api.apply_recipe, effect, "NO_SUCH_PRESET")
+    _recipe_errors(api.apply_recipe, effect, {"schema": 1, "look": {"brightness": "x"}})
+    _recipe_errors(api.apply_recipe, None, base)
+    _recipe_errors(api.capture_recipe, None)
+    _recipe_errors(api.resolve_recipe, "NO_SUCH_PRESET")
+
+
+@test("api: reload_recipe re-reads the file, honours recorded scope and errors clearly")
+def test_api_reload():
+    effect = make_effect()
+    folder = _tmp_dir()
+    try:
+        path = os.path.join(folder, "live.json")
+        recipe.write_recipe_file({"schema": 1, "name": "Live",
+                                  "shape": {"streak_count": 1234},
+                                  "look": {"brightness": 0.7}}, path)
+        assert api.apply_recipe(effect, path) == "live"
+        assert effect["dfx_recipe_source"] == path
+        assert list(effect["dfx_recipe_scope"]) == ["shape", "look"]
+        assert api.get_control(effect, "shape.streak_count") == 1234
+        assert api.get_control(effect, "look.brightness") == 0.7
+        # edit on disk, reload picks the new values up
+        recipe.write_recipe_file({"schema": 1, "name": "Live",
+                                  "shape": {"streak_count": 4321, "seed": 9},
+                                  "look": {"brightness": 1.4, "dust_color": "#aabbcc"}}, path)
+        assert api.reload_recipe(effect) == "live"
+        assert api.get_control(effect, "shape.streak_count") == 4321
+        assert api.get_control(effect, "shape.seed") == 9
+        assert api.get_control(effect, "look.brightness") == 1.4
+        assert api.get_control(effect, "look.dust_color") == "#aabbcc"
+        assert json.loads(effect["dfx_recipe"])["name"] == "Live"
+
+        # recorded scope: applying look-only remembers ["look"], reload only re-applies look
+        recipe.write_recipe_file({"schema": 1, "shape": {"seed": 33}, "look": {"brightness": 0.5}}, path)
+        assert api.apply_recipe(effect, path, sections=("look",)) == "live"
+        assert list(effect["dfx_recipe_scope"]) == ["look"]
+        assert api.get_control(effect, "look.brightness") == 0.5
+        assert api.get_control(effect, "shape.seed") == 9
+        recipe.write_recipe_file({"schema": 1, "shape": {"seed": 44}, "look": {"brightness": 0.9}}, path)
+        assert api.reload_recipe(effect) == "live"
+        assert api.get_control(effect, "look.brightness") == 0.9
+        assert api.get_control(effect, "shape.seed") == 9
+        # explicit sections override the recorded scope
+        assert api.reload_recipe(effect, sections="shape") == "live"
+        assert api.get_control(effect, "shape.seed") == 44
+
+        # invalid file: clear error, nothing changes
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write('{"schema": 1, "look": {"brightness": "broken"}}')
+        exc = _recipe_errors(api.reload_recipe, effect)
+        assert "look.brightness" in str(exc)
+        assert api.get_control(effect, "shape.seed") == 44
+        assert api.get_control(effect, "look.brightness") == 0.9
+        # missing file
+        os.remove(path)
+        exc = _recipe_errors(api.reload_recipe, effect)
+        assert "not found" in str(exc) or "could not read" in str(exc), str(exc)
+        # no source recorded
+        fresh = make_effect()
+        exc = _recipe_errors(api.reload_recipe, fresh)
+        assert "no recipe file source" in str(exc)
+        _recipe_errors(api.reload_recipe, None)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+@test("operators: recipe export, apply file and reload work and are registered")
+def test_recipe_operators():
+    registered = {cls.bl_idname for cls in operators.CLASSES}
+    assert {"dfx.recipe_apply_file", "dfx.recipe_export", "dfx.recipe_reload"} <= registered
+
+    effect = make_effect()
+    folder = _tmp_dir()
+    try:
+        api.set_control(effect, "shape.seed", 21)
+        api.set_control(effect, "look.glow_color", "#0a0b0c")
+        # export to an explicit path
+        path = os.path.join(folder, "exported.json")
+        assert bpy.ops.dfx.recipe_export(filepath=path) == {'FINISHED'}
+        data = api.read_recipe(path)
+        assert data["shape"]["seed"] == 21 and data["look"]["glow_color"] == "#0a0b0c"
+        assert sorted(os.listdir(folder)) == ["exported.json"]
+
+        # change the effect, then apply the exported file: values are restored and source set
+        api.set_control(effect, "shape.seed", 99)
+        api.set_control(effect, "look.glow_color", "#ffffff")
+        assert effect.get("dfx_recipe_source") in ("", None)
+        assert bpy.ops.dfx.recipe_apply_file(filepath=path) == {'FINISHED'}
+        assert api.get_control(effect, "shape.seed") == 21
+        assert api.get_control(effect, "look.glow_color") == "#0a0b0c"
+        assert effect["dfx_recipe_source"] == path
+
+        # reload reads edits from disk
+        data["shape"]["seed"] = 55
+        recipe.write_recipe_file(data, path)
+        assert bpy.ops.dfx.recipe_reload() == {'FINISHED'}
+        assert api.get_control(effect, "shape.seed") == 55
+
+        # invalid files are rejected without changing values or the recorded source
+        bad = os.path.join(folder, "bad.json")
+        with open(bad, "w", encoding="utf-8") as handle:
+            handle.write('{"schema": 1, "look": {"brightness": "broken"}}')
+        assert bpy.ops.dfx.recipe_apply_file(filepath=bad) == {'CANCELLED'}
+        assert api.get_control(effect, "shape.seed") == 55
+        assert effect["dfx_recipe_source"] == path
+
+        # default export path is //recipes/<effect>.json once the .blend is saved
+        blend = os.path.join(folder, "scene.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=blend)
+        assert bpy.ops.dfx.recipe_export() == {'FINISHED'}
+        default_target = os.path.join(folder, "recipes", "dissolve_fx.json")
+        assert os.path.isfile(default_target), os.listdir(folder)
+        assert api.read_recipe(default_target)["shape"]["seed"] == 55
+
+        # unframed effects without a source: reload poll is false, export still works
+        fresh = make_effect()
+        assert not bpy.ops.dfx.recipe_reload.poll()
+        assert bpy.ops.dfx.recipe_export(filepath=os.path.join(folder, "fresh.json")) == {'FINISHED'}
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+@test("snapshot: dfx_recipe survives refresh_bounds and a .blend save/reload round trip")
+def test_recipe_snapshot_persistence():
+    effect = make_effect()
+    raw = {"schema": 1, "name": "Persist", "description": "snapshot test",
+           "shape": {"streak_count": 2222, "dust_count": 31000},
+           "look": {"brightness": 1.25, "glow_color": "#223344"},
+           "future_top": {"x": [1, 2]}}
+    assert api.apply_recipe(effect, raw) == "live"
+    api.set_control(effect, "shape.seed", 17)
+    before_snap = effect["dfx_recipe"]
+    before_cap = api.capture_recipe(effect)
+    assert before_snap == recipe.dumps_canonical(before_cap)
+    assert json.loads(before_snap)["future_top"] == {"x": [1, 2]}
+
+    # move the source and refresh bounds: values, snapshot extras and metadata survive
+    model = core.sources(effect)[0]
+    model.location.z += 0.5
+    bpy.context.view_layer.update()
+    api.refresh_bounds(effect)
+    assert effect["dfx_recipe"] == before_snap
+    assert api.capture_recipe(effect) == before_cap
+    assert api.get_control(effect, "shape.streak_count") == 2222
+    assert api.get_control(effect, "shape.seed") == 17
+    assert api.get_control(effect, "look.brightness") == 1.25
+    assert api.get_control(effect, "look.glow_color") == "#223344"
+
+    uid = effect["dfx_uid"]
+    folder = _tmp_dir()
+    try:
+        path = os.path.join(folder, "snapshot.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=path)
+        bpy.ops.wm.open_mainfile(filepath=path)
+        reloaded = next(obj for obj in bpy.data.objects
+                        if obj.get("dfx_uid") == uid and obj.get("dfx_role") == core.ROLE_EFFECT)
+        assert reloaded["dfx_recipe"] == before_snap
+        assert api.capture_recipe(reloaded) == before_cap
+        assert json.loads(reloaded["dfx_recipe"])["future_top"] == {"x": [1, 2]}
+        assert api.get_control(reloaded, "shape.streak_count") == 2222
+        # the snapshot also makes the effect self-describing via write_recipe (no source needed)
+        exported = api.write_recipe(reloaded, os.path.join(folder, "exported.json"))
+        assert api.read_recipe(exported) == before_cap
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+@test("presets: built-ins come from JSON recipes and saved user presets are schema-1 recipes")
+def test_recipe_presets_compat():
+    presets_dir = os.path.join(ROOT, "dissolve_fx", "presets")
+    for stem in presets.BUILTIN_ORDER:
+        path = os.path.join(presets_dir, stem + ".json")
+        assert os.path.isfile(path), path
+        data = recipe.read_recipe_file(path, strict=True)
+        assert data == presets.BUILTIN_RECIPES[stem]
+    assert presets.BUILTIN_ORDER == ("REFERENCE", "CYBER", "EMERALD", "MONO")
+    assert presets.BUILTIN_PRESETS["REFERENCE"]["background"] == "#e4e4ec"
+    listing = api.list_presets()
+    builtin = {item["id"]: item for item in listing if item["builtin"]}
+    assert set(builtin) == set(presets.BUILTIN_ORDER)
+    assert all(item["description"] for item in builtin.values())
+    # preset ids resolve to complete normalized recipes
+    for stem in presets.BUILTIN_ORDER:
+        resolved = api.resolve_recipe(stem)
+        assert resolved == presets.BUILTIN_RECIPES[stem]
+    assert api.resolve_recipe("REFERENCE")["look"] == registry.default_section("look")
+
+    # new user presets are written as schema-1 look recipes
+    saved = presets.save_user_preset("Recipe Format Probe",
+                                     presets.BUILTIN_PRESETS["CYBER"])
+    try:
+        assert saved.startswith("USER:recipe_format_probe")
+        user_path = os.path.join(presets.PRESET_DIR, saved[len("USER:"):] + ".json")
+        with open(user_path, "r", encoding="utf-8", newline="") as handle:
+            text = handle.read()
+        data = json.loads(text)
+        assert text == recipe.dumps_canonical(data)
+        assert data["schema"] == 1 and data["name"] == "Recipe Format Probe"
+        assert set(data) == {"schema", "name", "description", "look"}
+        assert data["look"] == presets.BUILTIN_RECIPES["CYBER"]["look"]
+        assert api.resolve_recipe(saved)["look"] == data["look"]
+        user_items = [item for item in api.list_presets() if item["id"] == saved]
+        assert len(user_items) == 1 and user_items[0]["builtin"] is False
+        # saving a full recipe dict takes its look and description
+        saved2 = presets.save_user_preset(
+            "Recipe Look Probe",
+            {"schema": 1, "description": "from recipe",
+             "look": {"brightness": 1.75, "glow_color": "#102030"}})
+        assert presets.get_preset(saved2)["bright"] == 1.75
+        assert presets.get_preset(saved2)["glow"] == "#102030"
+        assert presets.get_preset(saved2)["description"] == "from recipe"
+        assert presets.delete_user_preset(saved2) is True
+    finally:
+        presets.delete_user_preset(saved)
+    assert not os.path.exists(os.path.join(presets.PRESET_DIR,
+                                           saved[len("USER:"):] + ".json"))
+
+
+@test("ui: recipe buttons and source label are shown for the active effect")
+def test_recipe_ui():
+    effect = make_effect()
+    folder = _tmp_dir()
+    try:
+        layout = FakeLayout()
+        ui.draw_main(layout, bpy.context)
+        assert layout.check_props() == []
+        ops = {args[0] for name, args, kw in layout.calls if name == "operator" and args}
+        assert {"dfx.recipe_apply_file", "dfx.recipe_export"} <= ops, ops
+        assert "dfx.recipe_reload" not in ops
+        assert not any("Recipe:" in str(args) + str(kw)
+                       for name, args, kw in layout.calls if name == "label")
+
+        path = os.path.join(folder, "hero.json")
+        api.write_recipe(effect, path)
+        assert api.apply_recipe(effect, path) == "live"
+        layout = FakeLayout()
+        ui.draw_main(layout, bpy.context)
+        assert layout.check_props() == []
+        ops = {args[0] for name, args, kw in layout.calls if name == "operator" and args}
+        assert {"dfx.recipe_apply_file", "dfx.recipe_export", "dfx.recipe_reload"} <= ops, ops
+        labels = [str(args) + str(kw) for name, args, kw in layout.calls if name == "label"]
+        assert any("Recipe:" in label and "hero.json" in label for label in labels), labels
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 # ------------------------------------------------------------------ runner

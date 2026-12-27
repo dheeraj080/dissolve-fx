@@ -36,8 +36,14 @@ jobs:
             libx11-6 libxext6 libxi6 libxxf86vm1 libxfixes3 libxrender1 \
             libxkbcommon0 libsm6 libice6 libgl1 libegl1 libgomp1
 
+      - name: Pure-Python recipe tests
+        run: python3 tests/test_recipe.py
+
       - name: Build extension
         run: python3 build.py
+
+      - name: Check generated JSON Schema is up to date
+        run: git diff --exit-code dissolve_fx/recipe.schema.json
 
       - name: Validate extension
         run: |

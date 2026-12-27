@@ -2,40 +2,13 @@
 
 import bpy
 
-from . import core
+from . import core, registry
 from .materials import Tree
 
-# key, label, default, min, max, subtype, description
-GEO_CONTROLS = (
-    ("amount", "Effect Amount", 1.0, 0.0, 1.0, 'FACTOR',
-     "0 = model only, 1 = full effect. Keyframe 0 to 1 to reveal the dissolve."),
-    ("erosion", "Erode Model Top", 0.0, 0.0, 1.0, 'FACTOR',
-     "Dissolves the solid model from the top down. 0 = intact model."),
-    ("seed", "Random Seed", 1.0, 0.0, 1000.0, 'NONE',
-     "Changes scatter positions, streak lengths and dust placement."),
-    ("streaks", "Streak Count", 14000.0, 0.0, 300000.0, 'NONE',
-     "Number of vertical streaks scattered over the model surface."),
-    ("width", "Streak Width", 1.0, 0.0, 10.0, 'NONE',
-     "Thickness of each streak."),
-    ("spacing", "Column Spacing", 1.0, 0.0, 5.0, 'NONE',
-     "Grid cell size that snaps streaks into aligned columns."),
-    ("up", "Length Up", 0.28, 0.0, 3.0, 'NONE',
-     "Longest upward streak as a fraction of the model height."),
-    ("down", "Length Down", 0.70, 0.0, 3.0, 'NONE',
-     "Longest downward streak as a fraction of the model height."),
-    ("split", "Up / Down Split", 0.45, 0.0, 1.0, 'FACTOR',
-     "Height (0-1) within each source object above which dust and upward streaks appear."),
-    ("dust", "Dust Count", 36000.0, 0.0, 500000.0, 'NONE',
-     "Number of point-cloud dots lifted above the model."),
-    ("dust_size", "Dust Size", 1.25, 0.0, 10.0, 'NONE',
-     "Radius of the dust dots."),
-    ("rise", "Dust Height", 0.45, 0.0, 5.0, 'NONE',
-     "How high the dust cloud rises, as a fraction of the model height."),
-    ("sparks", "Spark Count", 500.0, 0.0, 100000.0, 'NONE',
-     "Small bright warm dots scattered over the lower part of the model."),
-    ("viewport", "Viewport Density", 0.3, 0.0, 1.0, 'FACTOR',
-     "Fraction of streaks, dust and sparks kept in the viewport. Renders always use the full counts."),
-)
+# (key, label, default, min, max, subtype, description) derived from the control
+# registry so the Geometry Nodes interface, recipe validation and UI all share one
+# source of truth. Order matches the 4.2.0 interface so socket identifiers stay stable.
+GEO_CONTROLS = registry.legacy_geo_controls()
 GEO_BY_KEY = {spec[0]: spec for spec in GEO_CONTROLS}
 
 
@@ -63,6 +36,12 @@ def build_tree(name, info, solid_mat, streak_mat, uid, ng=None):
                 sock.subtype = subtype
         ng.interface.new_socket(name="Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
     else:
+        # Append sockets added since the effect was created (existing identifiers
+        # and their modifier values / keyframes are never touched).
+        core.ensure_interface(ng, [
+            (label, default, low, high, subtype, description)
+            for _key, label, default, low, high, subtype, description in GEO_CONTROLS
+        ])
         ng.nodes.clear()
 
     t = Tree(ng)

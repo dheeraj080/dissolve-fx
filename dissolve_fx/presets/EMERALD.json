@@ -1,0 +1,50 @@
+{
+  "schema": 1,
+  "name": "Emerald / Gold",
+  "description": "Gold streaks with a deep teal crown on a light background",
+  "look": {
+    "streak_ramp": [
+      [
+        0.0,
+        "#fff0c2"
+      ],
+      [
+        0.2,
+        "#f2a900"
+      ],
+      [
+        0.45,
+        "#0b4a43"
+      ],
+      [
+        0.7,
+        "#1f9d86"
+      ],
+      [
+        1.0,
+        "#a8ddcd"
+      ]
+    ],
+    "model_ramp": [
+      [
+        0.0,
+        "#e0a530"
+      ],
+      [
+        0.3,
+        "#08231f"
+      ],
+      [
+        1.0,
+        "#156354"
+      ]
+    ],
+    "streak_opacity": 0.75,
+    "brightness": 1.0,
+    "mist_height": 0.42,
+    "floor_glow": 0.9,
+    "dust_color": "#0e5e55",
+    "glow_color": "#f2b530",
+    "background_color": "#ecebe4"
+  }
+}

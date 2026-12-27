@@ -194,6 +194,37 @@ def find_socket(node_group, name):
     return None
 
 
+def ensure_interface(node_group, specs):
+    """Append any missing Geometry Nodes input sockets to an existing node group.
+
+    ``specs`` rows are ``(name, default, min, max, subtype, description)``.
+    Existing interface items are never modified or reordered, so socket
+    identifiers and the modifier values / keyframes attached to them stay valid.
+    Returns the names of the sockets that were added.
+    """
+    if node_group is None:
+        return []
+    existing = set()
+    for item in node_group.interface.items_tree:
+        if (getattr(item, "item_type", None) == 'SOCKET'
+                and getattr(item, "in_out", None) == 'INPUT'):
+            existing.add(item.name)
+    added = []
+    for name, default, low, high, subtype, description in specs:
+        if name in existing:
+            continue
+        sock = node_group.interface.new_socket(name=name, in_out='INPUT',
+                                               socket_type='NodeSocketFloat',
+                                               description=description)
+        sock.default_value = float(default)
+        sock.min_value = float(low)
+        sock.max_value = float(high)
+        if subtype != 'NONE':
+            sock.subtype = subtype
+        added.append(name)
+    return added
+
+
 # ---------------------------------------------------------------- geometry helpers
 def gather_sources(context):
     """Selected mesh objects plus their mesh children, skipping generated parts."""
